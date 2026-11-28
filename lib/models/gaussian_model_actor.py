@@ -304,8 +304,8 @@ class GaussianModelActor(GaussianModel):
             samples_xyz = torch.matmul(rots, samples.unsqueeze(-1)).squeeze(-1) + origins # [N, M, 3]                    
             num_gaussians = self.get_xyz.shape[0]
             points_inside_box = torch.logical_and(
-                torch.all((samples_xyz >= self.min_xyz).view(num_gaussians, -1), dim=-1),
-                torch.all((samples_xyz <= self.max_xyz).view(num_gaussians, -1), dim=-1),
+                torch.all((samples_xyz >= self.min_xyz).flatten(start_dim=1), dim=-1),
+                torch.all((samples_xyz <= self.max_xyz).flatten(start_dim=1), dim=-1),
             )
             points_outside_box = torch.logical_not(points_inside_box)           
             
@@ -375,9 +375,10 @@ class GaussianModelActor(GaussianModel):
         gt_image_permuted = gt_image.permute(1, 2, 0)
 
 #############################
+        # FOR1 = o3d.geometry.TriangleMesh.create_coordinate_frame(size=5, origin=[0, 0, 0])
         # obj_origin = o3d.geometry.PointCloud()
         # obj_origin.points = o3d.utility.Vector3dVector(self.get_xyz.cpu().detach().numpy())
-        # o3d.visualization.draw_geometries([obj_origin])
+        # o3d.visualization.draw_geometries([obj_origin, FOR1])
 
         # points_xyz = object_coordinates_3D[filter_mask].detach().cpu().numpy()
         # points_clr = gt_image_permuted[filter_mask].detach().cpu().numpy()
@@ -409,6 +410,7 @@ class GaussianModelActor(GaussianModel):
 
         # FOR1 = o3d.geometry.TriangleMesh.create_coordinate_frame(size=5, origin=[0, 0, 0])
         # o3d.visualization.draw_geometries([point_cloud, line_set, FOR1])
+        # o3d.visualization.draw_geometries([point_cloud, obj_origin, line_set, FOR1])
 ##############################
 
 
@@ -505,6 +507,7 @@ class GaussianModelActor(GaussianModel):
         # scales = self.scaling_inverse_activation(quantile_scale.unsqueeze(0).repeat(fused_point_cloud.shape[0], 1))
         fused_shape = fused_point_cloud.shape[0]
         all_point_cloud = torch.concat([fused_point_cloud, original_point_cloud], dim=0)
+        torch.cuda.empty_cache()
         all_dist2 = torch.clamp_min(distCUDA2(all_point_cloud), 0.0000001)
         dist2 = all_dist2[:fused_shape]        
         scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 3)
@@ -518,7 +521,7 @@ class GaussianModelActor(GaussianModel):
         axis[~mask][:, 1] = 0
         axis[~mask][:, 2] = 1
         # half_theta = np.arccos(object_normal_downsampled[:,2]) / 2
-        half_theta = torch.arccos(object_normal_downsampled[:,2:3]) / 2
+        half_theta = torch.arccos(object_normal_downsampled[:,2:3].clamp(-1., 1.)) / 2
         # q_w = np.cos(half_theta).reshape(-1,1)
         q_w = torch.cos(half_theta)
         # q_xyz = axis * np.sin(half_theta).reshape(-1,1)
