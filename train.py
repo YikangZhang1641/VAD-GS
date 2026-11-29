@@ -1,4 +1,5 @@
 import os
+import json
 import torch
 import patchmatch_cuda
 
@@ -102,6 +103,24 @@ def monitor_resources(
         time.sleep(interval)
 
     nvmlShutdown()
+
+
+def record_completion(iteration, stage, view_id, model_name, model, points_before, source_views=None, *, triggers):
+    # 读取形状即可获得实际入点数，不复制 Gaussian 或保留其计算图。
+    points_after = model.get_xyz.shape[0]
+    record = {
+        'time': time.time(), 'pid': os.getpid(), 'iteration': int(iteration),
+        'stage': stage, 'view_id': int(view_id), 'model': model_name, 'triggers': triggers,
+        'points_before': points_before, 'points_added': points_after - points_before,
+        'points_after': points_after,
+    }
+    if source_views is not None:
+        record['source_views'] = [int(v) for v in source_views]
+    with open(os.path.join(cfg.model_path, 'completion.jsonl'), 'a') as f:
+        f.write(json.dumps(record) + '\n')
+    tqdm.write(f"[Completion] iter={iteration:6d} stage={stage:<6} view={view_id:4d} "
+               f"model={model_name:<10} added={record['points_added']:8d} "
+               f"points={points_before:9d}->{points_after:9d} trigger={'+'.join(triggers):<44}")
 
 
 def training():
@@ -438,13 +457,24 @@ def training():
 
                     # 2.2.1 整体过差时直接进行背景 global 补全。
                     if _similarity < 0.6 or bg_missing_ratio > 0.3 or bg_unsupported_low_acc_ratio > 0.1:
+                        global_triggers = []
+                        if _similarity < 0.6:
+                            global_triggers.append('low_ssim')
+                        if bg_missing_ratio > 0.3:
+                            global_triggers.append('many_missing')
+                        if bg_unsupported_low_acc_ratio > 0.1:
+                            global_triggers.append('unsupported_low_acc')
+                        points_before = gaussians.background.get_xyz.shape[0]
                         reconstruct_global(
                             viewpoint_cam, viewpoint_full_stack, dataset, gaussians, render_cache, cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg
                         )
+                        record_completion(iteration, 'global', current_view, 'background',
+                                          gaussians.background, points_before, triggers=global_triggers)
                     # 2.2.2 按静态 segment 汇集缺失点、选择视角并调用 reconstruct_local。
                     elif not optim_args.skip_view_selection:
                         sampled_states = sample_vacancy_state.cpu().numpy()
                         sampled_has_voxel = sample_voxel_comparable.cpu().numpy()
+                        sampled_low_acc = sample_low_acc.cpu().numpy()
                         sampled_colors, sampled_segment_ids = np.unique(
                             segment_img[sample_y, sample_x], axis=0, return_inverse=True)
                         _, local_voxel_sources, local_visible_voxels, _ = viewpoint_cam.guidance['bkgd_voxel']
@@ -485,14 +515,24 @@ def training():
 
                             # 两套视角暂分别调用；后续在此合并视角或划分补全区域。
                             for ref_src_views, missing_samples in segment_viewsets:
+                                local_triggers = []
+                                if (missing_samples & sampled_low_acc).any():
+                                    local_triggers.append('low_acc')
+                                if (missing_samples & ~sampled_low_acc & sampled_has_voxel).any():
+                                    local_triggers.append('voxel_depth')
+                                if (missing_samples & ~sampled_low_acc & ~sampled_has_voxel).any():
+                                    local_triggers.append('prior_reprojection')
                                 local_render_pkg = soft_render_pkg
                                 # 1125 暂时考虑只使用square mask和bkgd mask(只剔除sky与dynamic)，object mask只是用于统合视角集合的来源。
+                                points_before = gaussians.background.get_xyz.shape[0]
                                 reconstruct_local(
                                     ref_src_views, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                                     render_cache, mono_normal, local_render_pkg, reconstruction_mask=background_mask_np, #segment_mask,
                                     missing_uv=np.column_stack((sample_x[missing_samples], sample_y[missing_samples])),
                                     iteration=iteration, optim_args=optim_args, gt_image=gt_image,
                                     sky_mask=sky_mask, dynamic_mask=dynamic_mask, sample_radius=sample_radius)
+                                record_completion(iteration, 'local', current_view, 'background',
+                                                  gaussians.background, points_before, ref_src_views[1:], triggers=local_triggers)
 
             # 3. Actor 分支：独立 acc 检测 → 共视帧选择 → reconstruct_actor。
             # 与背景 global/local 分支平级；只渲染当前 actor 自身的 Gaussian。
@@ -557,10 +597,13 @@ def training():
                             if len(ref_src_views) < 3:
                                 continue
 
+                            points_before = obj_model.get_xyz.shape[0]
                             reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians, gaussians_renderer, 
                                 iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, obj_render_pkg, sample_radius=actor_sample_radius,
                                 missing_uv=np.column_stack((actor_x_np[actor_missing], actor_y_np[actor_missing]))
                             )
+                            record_completion(iteration, 'actor', current_view, obj_name,
+                                              obj_model, points_before, ref_src_views[1:], triggers=['low_actor_acc'])
                     finally:
                         gaussians.set_visibility(actor_previous_include)
                         gaussians.parse_camera(actor_previous_camera)
