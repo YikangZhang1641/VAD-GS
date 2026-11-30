@@ -581,8 +581,6 @@ def training():
                             # voxel 只提供共视关系，不投影 voxel，也不使用其坐标或深度。
                             visibility = obj_model.grape_trellis.get_visibility()
                             actor_visibility = visibility[visibility[:, current_view]]
-                            if not len(actor_visibility):
-                                continue
                             candidates = [int(v) for v in train_view_ids if v != current_view and v in obj_views and actor_visibility[:, v].any()]
                             ref_src_views = [current_view]
                             uncovered = np.ones(len(actor_visibility), dtype=np.bool_)
@@ -594,6 +592,13 @@ def training():
                                 source_id = candidates.pop(selected)
                                 ref_src_views.append(source_id)
                                 uncovered &= ~actor_visibility[:, source_id]
+                            if len(ref_src_views) < 3:
+                                # 共视点不足时，退回同一 actor 可见的训练帧；优先时间相邻、投影面积较大的视角。
+                                fallback_views = [int(v) for v in train_view_ids if v in obj_views and v not in ref_src_views]
+                                fallback_views.sort(key=lambda v: (
+                                    abs(viewpoint_full_stack[v].meta['frame_idx'] - viewpoint_cam.meta['frame_idx']),
+                                    -obj_views[v][0]))
+                                ref_src_views.extend(fallback_views[:5 - len(ref_src_views)])
                             if len(ref_src_views) < 3:
                                 continue
 
