@@ -752,7 +752,7 @@ class GaussianModel(nn.Module):
         fused_shape = fused_point_cloud.shape[0]
         all_point_cloud = torch.concat([fused_point_cloud, original_point_cloud], dim=0)
         torch.cuda.empty_cache()
-        all_dist2 = torch.clamp_min(distCUDA2(all_point_cloud), 0.1)
+        all_dist2 = torch.clamp_min(distCUDA2(all_point_cloud), 0.0000001)
         dist2 = all_dist2[:fused_shape]        
         scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 3)
 
