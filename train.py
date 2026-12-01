@@ -24,6 +24,7 @@ from lib.models.trellis import parallel_rasterize
 from lib.models.street_gaussian_model import quaternion_raw_multiply, matrix_to_quaternion, quaternion_to_matrix
 from lib.models.mvs import densify_bkgd_by_viewpoint, vggt_region_has_missing_depth, get_actor_pose_world
 from lib.datasets.vggt_prediction_io import get_vggt_pixel_source_views
+from lib.models.fisher_view_selection import sample_viewset_from_fisher
 from densification import reconstruct_global, reconstruct_local, reconstruct_actor, plot_densification_projection
 ############################
 import time
@@ -304,6 +305,10 @@ def training():
     render_cache_iterations = {}
     next_render_cache_iterations = {}
     completion_pending = {}
+    fisher_feature_cache = {}
+    completion_view_selection = optim_args.get('completion_view_selection', 'fisher')
+    if completion_view_selection not in ('fisher', 'heuristic'):
+        raise ValueError(f'Unknown completion_view_selection: {completion_view_selection}')
     for iteration in range(start_iter, training_args.iterations + 1):
 
         iter_start.record()
@@ -626,18 +631,36 @@ def training():
                                 # depth_source 是可见体素子集内的索引，先还原为 trellis 全局索引。
                                 voxel_selection[local_visible_ids[voxel_sources]] = True
                                 if voxel_selection.any() and local_trellis.get_visibility()[voxel_selection].any():
-                                    trellis_ref_src_views, _, _ = local_trellis.sample_viewset_from_obj_mask(
-                                        current_view, voxel_selection, point_obs_ratio=0.5, N=4)
-                                    trellis_ref_src_views = [current_view] + [int(v) for v in trellis_ref_src_views[1:] if v in sample_allowed_views]
+                                    if completion_view_selection == 'fisher':
+                                        trellis_ref_src_views, selection_stats = sample_viewset_from_fisher(
+                                            current_view, np.column_stack((sample_x[voxel_missing], sample_y[voxel_missing])),
+                                            viewpoint_full_stack, render_cache, local_trellis, sample_voxel_info,
+                                            fisher_feature_cache, N=4)
+                                        selection_stats.update(iteration=iteration, view_id=current_view, region='voxel')
+                                        with open(os.path.join(cfg.model_path, 'view_selection.jsonl'), 'a') as handle:
+                                            handle.write(json.dumps(selection_stats, allow_nan=False) + '\n')
+                                    else:
+                                        trellis_ref_src_views, _, _ = local_trellis.sample_viewset_from_obj_mask(
+                                            current_view, voxel_selection, point_obs_ratio=0.5, N=4)
+                                        trellis_ref_src_views = [current_view] + [int(v) for v in trellis_ref_src_views[1:] if v in sample_allowed_views]
                                     segment_viewsets.append((trellis_ref_src_views, voxel_missing))
 
                             prior_missing = segment_missing & ~sampled_has_voxel
                             if prior_missing.any():
                                 prior_selection = np.zeros((img_H, img_W), dtype=np.bool_)
                                 prior_selection[sample_y[prior_missing], sample_x[prior_missing]] = True
-                                prior_ref_src_views, _ = local_trellis.sample_viewset_from_vggt_mask(
-                                    current_view, prior_selection, viewpoint_cam, sample_voxel_info,
-                                    point_obs_ratio=0.5, N=4, allowed_view_ids=train_view_ids)
+                                if completion_view_selection == 'fisher':
+                                    prior_ref_src_views, selection_stats = sample_viewset_from_fisher(
+                                        current_view, np.column_stack((sample_x[prior_missing], sample_y[prior_missing])),
+                                        viewpoint_full_stack, render_cache, local_trellis, sample_voxel_info,
+                                        fisher_feature_cache, N=4)
+                                    selection_stats.update(iteration=iteration, view_id=current_view, region='prior')
+                                    with open(os.path.join(cfg.model_path, 'view_selection.jsonl'), 'a') as handle:
+                                        handle.write(json.dumps(selection_stats, allow_nan=False) + '\n')
+                                else:
+                                    prior_ref_src_views, _ = local_trellis.sample_viewset_from_vggt_mask(
+                                        current_view, prior_selection, viewpoint_cam, sample_voxel_info,
+                                        point_obs_ratio=0.5, N=4, allowed_view_ids=train_view_ids)
                                 segment_viewsets.append((prior_ref_src_views, prior_missing))
 
                             if not segment_viewsets:
