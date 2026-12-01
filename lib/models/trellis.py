@@ -339,9 +339,12 @@ class GrapeTrellis:
                     belief_sum[i] = 0
                     continue
                 tmp = self.calculate_belief_view_pair(rootvine_xyz[obs_voxel_idx], self.c2ws[ref_src_view_ids[-1]], self.c2ws[v])
-                belief_sum[i] += 0 if np.isnan(tmp) else tmp
+                belief_sum[i] += tmp if np.isfinite(tmp) else 0
             # src1 = candidates[np.argmax(belief_sum)]
-            src1 = candidates[np.random.choice(len(belief_sum), p=belief_sum/belief_sum.sum())]
+            total_belief = belief_sum.sum()
+            if not np.isfinite(total_belief) or total_belief <= 0:
+                break
+            src1 = candidates[np.random.choice(len(belief_sum), p=belief_sum/total_belief)]
 
             ref_src_view_ids.append(src1)
 
