@@ -24,7 +24,7 @@ from lib.models.trellis import parallel_rasterize
 from lib.models.street_gaussian_model import quaternion_raw_multiply, matrix_to_quaternion, quaternion_to_matrix
 from lib.models.mvs import densify_bkgd_by_viewpoint, vggt_region_has_missing_depth, get_actor_pose_world
 from lib.datasets.vggt_prediction_io import get_vggt_pixel_source_views
-from densification import reconstruct_global, reconstruct_local, reconstruct_actor
+from densification import reconstruct_global, reconstruct_local, reconstruct_actor, plot_densification_projection
 ############################
 import time
 import matplotlib.pyplot as plt
@@ -191,7 +191,39 @@ def training():
 
     FULL_STACK_LENGTH = len(viewpoint_full_stack)
     DIVERSITY_THRES = 1e-5
-    view_stack_iter = start_iter // len(scene.getTrainCameras())
+    train_stack_length = len(scene.getTrainCameras())
+    view_stack_iter = start_iter // train_stack_length
+
+    propagation_progress = optim_args.get('propagation_progress', [0.05, 0.15, 0.30, 0.45])
+    opacity_reset_until_iter = optim_args.get('opacity_reset_until_iter', optim_args.densify_until_iter)
+    opacity_reset_iters = list(range(optim_args.opacity_reset_interval,
+                                    opacity_reset_until_iter, optim_args.opacity_reset_interval))
+    if data_args.white_background and optim_args.densify_from_iter < opacity_reset_until_iter:
+        opacity_reset_iters.append(optim_args.densify_from_iter)
+    propagation_stack_iters = []
+    for progress in propagation_progress:
+        stack_id = max(2, int(np.ceil((training_args.iterations * progress - 1) / train_stack_length)) + 1)
+        # reset 后训练两轮；整个检测轮结束后，再完整训练两轮才允许下一次 reset。
+        # 主动补全可晚于普通增密截止时间，额外轮次只受总训练长度限制。
+        while stack_id * train_stack_length <= training_args.iterations:
+            stack_start = (stack_id - 1) * train_stack_length + 1
+            stack_end = stack_id * train_stack_length
+            if not any(stack_start - 2 * train_stack_length < reset_iter <= stack_end + 2 * train_stack_length
+                       for reset_iter in opacity_reset_iters):
+                propagation_stack_iters.append(stack_id)
+                break
+            # 优先提前一轮避开 reset，避免把早期补全推迟到 reset 之后。
+            previous_start = stack_start - train_stack_length
+            previous_end = stack_end - train_stack_length
+            if stack_id > 2 and stack_id - 1 not in propagation_stack_iters and not any(
+                    previous_start - 2 * train_stack_length < reset_iter <= previous_end + 2 * train_stack_length
+                    for reset_iter in opacity_reset_iters):
+                propagation_stack_iters.append(stack_id - 1)
+                break
+            stack_id += 1
+    propagation_stack_iters = sorted(set(propagation_stack_iters))
+    print(f'Active reconstruction stacks (stack, start iteration): '
+          f'{[(stack_id, (stack_id - 1) * train_stack_length + 1) for stack_id in propagation_stack_iters]}')
 
     include_list = list(set(gaussians.model_name_id.keys()) - set(["background"]))
 
@@ -273,7 +305,7 @@ def training():
         # render_cache[randidx]['depth'] /= render_cache[randidx]['acc'].clamp_min(1e-6)
         # # image, acc, viewspace_point_tensor, visibility_filter, radii = soft_render_pkg["rgb"], soft_render_pkg['acc'], soft_render_pkg["viewspace_points"], soft_render_pkg["visibility_filter"], soft_render_pkg["radii"]
         ####################################################
-        if view_stack_iter % optim_args.propagation_interval == 0 and iteration > optim_args.propagated_iteration_begin and iteration < optim_args.propagated_iteration_end and randidx in render_cache:
+        if view_stack_iter in propagation_stack_iters and randidx in render_cache:
             completion_log_dir = os.path.join(cfg.model_path, 'log_images', 'completion', f'stack_{view_stack_iter:04d}')
             os.makedirs(completion_log_dir, exist_ok=True)
             completion_image_prefix = os.path.join(completion_log_dir, f'{iteration:06d}_view_{current_view:04d}')
@@ -286,9 +318,11 @@ def training():
 
             # 1. 共用网格采样：背景和 actor 使用同一组坐标、状态与补全半径。
             grid_size, max_samples = 32, 512
+            radius_begin_stack = optim_args.get('propagation_radius_begin_stack', propagation_stack_iters[0])
+            radius_end_stack = optim_args.get('propagation_radius_end_stack', propagation_stack_iters[-1])
             completion_progress = np.clip(
-                (iteration - optim_args.propagated_iteration_begin) /
-                (optim_args.propagated_iteration_end - optim_args.propagated_iteration_begin), 0.0, 1.0)
+                (view_stack_iter - radius_begin_stack) /
+                max(1, radius_end_stack - radius_begin_stack), 0.0, 1.0)
             sample_radius = int(round(128 + (grid_size - 128) * completion_progress))
             background_mask_np = background_mask.detach().cpu().numpy()[0]
             grid_origin_x, grid_origin_y = np.meshgrid(
@@ -853,7 +887,7 @@ def training():
                         tensor_dict.update(tensors)
 
             # Reset opacity
-            if iteration < optim_args.densify_until_iter:
+            if iteration < opacity_reset_until_iter:
                 if iteration % optim_args.opacity_reset_interval == 0:
                     gaussians.reset_opacity()
                 if data_args.white_background and iteration == optim_args.densify_from_iter:
