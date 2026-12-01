@@ -32,6 +32,9 @@ cfg.eval.skip_test = False
 cfg.eval.eval_train = False
 cfg.eval.eval_test = True
 cfg.eval.quiet = False
+cfg.eval.eval_geometry = True
+cfg.eval.geometry_thresholds = [0.1, 0.2, 0.5]  # meters
+cfg.eval.geometry_min_acc = 0.5
 
 cfg.train = CN()
 cfg.train.debug_from = -1

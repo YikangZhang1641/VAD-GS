@@ -74,6 +74,9 @@ class BaseVisualizer():
         if self.save_image:
             imageio.imwrite(os.path.join(self.result_dir, f'{name}_depth.png'), self.depth_visualize_func(depth.max() - depth))
             np.save(os.path.join(self.result_dir, f'{name}_depth.npy'), depth)
+            # Keep acc alongside raw sum(w*z), so metrics can recover camera-Z.
+            np.save(os.path.join(self.result_dir, f'{name}_acc.npy'),
+                    result['acc'].detach().permute(1, 2, 0).cpu().numpy())
                     
         if self.save_video:
             self.depths.append(depth)
