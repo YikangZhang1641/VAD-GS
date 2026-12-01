@@ -340,7 +340,7 @@ class GaussianModelActor(GaussianModel):
         return reg_loss
         
         
-    def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, obj_rots, obj_trans, init_opacity=0.5, target_count=1000):
+    def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, obj_rots, obj_trans, init_opacity=0.5, target_count=1000, *, missing_uv=None, core_radius=2):
         # inverse project pixels into 3D scenes
         self.completion_stats = {'candidate_points': int(filter_mask.sum()), 'after_downsample': 0,
                                  'after_overlap': 0, 'after_sampling': 0}
@@ -419,6 +419,7 @@ class GaussianModelActor(GaussianModel):
         inside_bbox = ((object_coordinates_3D >= self.min_xyz) & (object_coordinates_3D <= self.max_xyz)).all(dim=-1)
         filter_mask = filter_mask & inside_bbox
         self.completion_stats['after_bbox'] = int(filter_mask.sum())
+        priority_mask = self.prepare_completion_core(filter_mask, missing_uv, core_radius)
 
         # 物体局部 3D 网格：每个有候选点的格子随机保留一点，再由下方采样限制总量。
         use_grid_sampling = True
@@ -443,6 +444,7 @@ class GaussianModelActor(GaussianModel):
             first_in_grid[1:] = sorted_ids[1:] != sorted_ids[:-1]
             grid_sample_mask = torch.zeros_like(filter_mask)
             grid_sample_mask.view(-1)[valid_indices[order[first_in_grid]]] = True
+            grid_sample_mask |= priority_mask & grid_mask
             filter_mask = grid_sample_mask
 
         if not filter_mask.any():
@@ -455,7 +457,8 @@ class GaussianModelActor(GaussianModel):
         keep = self.filter_completion_candidates(
             object_coordinates_3D.reshape(-1, 3)[candidate_indices],
             voxel_size=(grid_max_cpu - grid_min_cpu) / grid_resolution,
-            origin=grid_min_cpu, grid_max=grid_max_cpu)
+            origin=grid_min_cpu, grid_max=grid_max_cpu,
+            priority=priority_mask.reshape(-1)[candidate_indices])
         filter_mask = torch.zeros_like(filter_mask)
         filter_mask.view(-1)[candidate_indices[keep]] = True
         if keep.numel() == 0:
@@ -574,6 +577,7 @@ class GaussianModelActor(GaussianModel):
             # "semantic" : new_semantic,
         })
         self.update_completion_occupancy(fused_point_cloud)
+        self.finish_completion_targets(filter_mask)
 
 
                             

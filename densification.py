@@ -162,7 +162,7 @@ def reconstruct_global(viewpoint_cam, viewpoint_full_stack, dataset, gaussians, 
 @torch.no_grad()
 def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                       render_cache, mono_normal, soft_render_pkg, *, reconstruction_mask, missing_uv,
-                      iteration, optim_args, gt_image, sky_mask, dynamic_mask, sample_radius=16):
+                      iteration, optim_args, gt_image, sky_mask, dynamic_mask, sample_radius=16, core_radius=2):
     """Complete background squares using cached renders; sample_radius is the half-side length."""
     # # Debug: reference first, followed by selected prior source views.
     # fig, axes = plt.subplots(1, len(ref_src_views), figsize=(5 * len(ref_src_views), 4), squeeze=False)
@@ -175,9 +175,14 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
     # plt.show()
     
     randidx = viewpoint_cam.id
+    model = gaussians.background
+    targets = model.completion_target_results(missing_uv, core_radius)
+    model.completion_stats = {'targets': targets}
     src_idxs = [view_id for view_id in ref_src_views[1:] if view_id in render_cache]
     if len(src_idxs) < 2:
-        return
+        return targets
+    for target in targets:
+        target['status'] = 'no_propagation'
     # TODO(depth): 缓存已归一化为 depth/acc；低 acc 区域的传播初值仍需考虑覆盖可信度。
     rendered_depth = soft_render_pkg['depth'][0]
     rendered_normal = soft_render_pkg['normals']
@@ -195,6 +200,8 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
 
     # depth_propagation(randidx, src_idxs, rendered_depth.detach().cpu().numpy(), rendered_normal.detach().cpu().numpy().transpose(1,2,0), viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
     propagated_depth, cost, propagated_normal = depth_propagation(randidx, src_idxs, rendered_depth, rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
+    if propagated_depth is None:
+        return targets
     propagated_normal = (propagated_normal.view(-1, 3).permute(1, 0)).view(3, viewpoint_cam.image_height, viewpoint_cam.image_width)                
     
     propagated_depth = propagated_depth.to(rendered_depth.device)
@@ -215,6 +222,7 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
     ref_K = viewpoint_cam.K
     ref_pose = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
     geometric_counts = None
+    valid_source_count = 0
 
     for idx in range(len(src_idxs)):
         src_idx = src_idxs[idx]
@@ -231,6 +239,9 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
         #get the src_depth first
         src_idxs_for_src = src_idxs[:idx] + src_idxs[idx + 1:] + [randidx]
         src_depth, cost, src_normal = depth_propagation(src_idx, src_idxs_for_src, src_rendered_depth, src_rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
+        if src_depth is None:
+            continue
+        valid_source_count += 1
         mask, depth_reprojected, x2d_src, y2d_src, relative_depth_diff = check_geometric_consistency(propagated_depth.unsqueeze(0), ref_K.unsqueeze(0), 
                                                                                                         ref_pose.unsqueeze(0), src_depth.unsqueeze(0), 
                                                                                                         src_K.unsqueeze(0), src_pose.unsqueeze(0), thre1=2, thre2=0.01)
@@ -239,9 +250,13 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
         else:
             geometric_counts += mask.to(torch.uint8)
             
+    for target in targets:
+        target['status'] = 'no_consistent_sources'
+    if geometric_counts is None or valid_source_count < 2:
+        return targets
     cost = geometric_counts.squeeze() # 这里cost大约代表各视角下共享视野的部分，越高代表被共同观测且匹配成功的视角越多
     # cost_mask = cost >= 2
-    cost_mask = cost >= len(src_idxs)*0.5 #0.75
+    cost_mask = cost >= valid_source_count*0.5 #0.75
     
     #set -10 as nan     
     update_mask = (cost_mask & valid_mask & torch.from_numpy(obj_mask).to(cost_mask.device)).unsqueeze(0).repeat(3, 1, 1)
@@ -259,7 +274,9 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
     propagated_mask = propagated_mask & obj_mask
     
     valid_count = int(propagated_mask.sum())
-    if valid_count > 3:
+    for target in targets:
+        target['status'] = 'no_valid_candidates'
+    if valid_count > 0:
         K = viewpoint_cam.K
         cam2target = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
         target_count = valid_count
@@ -273,14 +290,17 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
         #     target_count = max(1, valid_count // 16)
         # only for debug. 后续关闭
         acc = soft_render_pkg['acc']
-        gaussians.background.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), acc, gt_image, init_opacity=0.3, target_count=target_count) 
+        gaussians.background.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), acc, gt_image, init_opacity=0.3, target_count=target_count,
+                                                          missing_uv=missing_uv, core_radius=core_radius)
+        targets = model.completion_stats['targets']
+    return targets
 
 
 
 @torch.no_grad()
 def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                       gaussians_renderer, iteration, optim_args, gt_image, sky_mask, dynamic_mask,
-                      mono_normal, obj_render_pkg, *, missing_uv, sample_radius=16):
+                      mono_normal, obj_render_pkg, *, missing_uv, sample_radius=16, core_radius=2):
     """Complete an actor using caller-selected views and its reference render.
 
     ref_src_views contains the reference ID first, followed by source IDs.
@@ -297,6 +317,8 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
                                  obj_render_pkg['depth'][0] / render_acc[0].clamp_min(1e-6), 0.)
     rendered_normal = obj_render_pkg['normals']
     obj_model = getattr(gaussians, obj_name)
+    targets = obj_model.completion_target_results(missing_uv, core_radius)
+    obj_model.completion_stats = {'targets': targets}
     obj_mask = torch.any(dynamic_mask==dynamic_id, axis=0)
     square_mask = torch.zeros_like(obj_mask)
     height, width = obj_mask.shape
@@ -319,11 +341,13 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
     # Use the supplied source IDs directly; do not sample or rank views here.
     src_idxs = [src_idx for src_idx in ref_src_views[1:] if src_idx in obj_views and src_idx != randidx]
     if len(src_idxs) < 2:
-        return
+        return targets
+    for target in targets:
+        target['status'] = 'no_propagation'
     propagated_depth, cost, propagated_normal = depth_propagation(randidx, src_idxs, rendered_depth, rendered_normal, viewpoint_full_stack, dataset, vehicle_name=vehicle_name, patch_size=20, actor_pose=gaussians.actor_pose)
     if propagated_depth is None:
         print("no props")
-        return 
+        return targets
 
     # depth_propagation already returns reference-camera normals.
     propagated_normal = (propagated_normal.view(-1, 3).permute(1, 0)).view(3, viewpoint_cam.image_height, viewpoint_cam.image_width)                
@@ -374,8 +398,10 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
         else:
             geometric_counts += mask.to(torch.uint8)
 
+    for target in targets:
+        target['status'] = 'no_consistent_sources'
     if geometric_counts is None or valid_source_count < 2:
-        return
+        return targets
     cost = geometric_counts.squeeze() # 这里cost大约代表各视角下共享视野的部分，越高代表被共同观测且匹配成功的视角越多
     # cost_mask = cost >= 2
     cost_mask = cost >= valid_source_count*0.5
@@ -395,7 +421,9 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
         propagated_mask = propagated_mask & obj_mask
 
     valid_count = int(propagated_mask.sum())
-    if valid_count > 3:
+    for target in targets:
+        target['status'] = 'no_valid_candidates'
+    if valid_count > 0:
         K = viewpoint_cam.K
         cam2target = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
         
@@ -412,4 +440,7 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
         #     target_count = min(valid_count // 16, 100)
 
         # target_count = min(valid_count, max(10, target_count))
-        obj_model.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), render_acc, gt_image, obj_rots, obj_trans, init_opacity=0.3, target_count=target_count) 
+        obj_model.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), render_acc, gt_image, obj_rots, obj_trans, init_opacity=0.3, target_count=target_count,
+                                               missing_uv=missing_uv, core_radius=core_radius)
+        targets = obj_model.completion_stats['targets']
+    return targets

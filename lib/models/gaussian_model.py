@@ -586,7 +586,7 @@ class GaussianModel(nn.Module):
     def parse_camera(self, camera: Camera):
         pass
 
-    def weighted_random_sampling(self, world_coords, colors, normals, mask, acc, target_count=5000):
+    def weighted_random_sampling(self, world_coords, colors, normals, mask, acc, target_count=5000, priority_mask=None, return_indices=False):
         H, W = mask.shape
 
         # Flatten
@@ -604,7 +604,8 @@ class GaussianModel(nn.Module):
 
         N = valid_coords.shape[0]
         if N == 0:
-            return torch.empty(0, 3), torch.empty(0, 3)
+            result = (valid_coords, valid_colors, valid_normals)
+            return result + (mask_flat.nonzero(as_tuple=True)[0],) if return_indices else result
 
         # Compute inverse weight: low acc => high weight
         # weights = 1.0 - valid_acc  # acc越小权重越大
@@ -615,13 +616,24 @@ class GaussianModel(nn.Module):
         weights = weights / weights.sum()  # 归一化
 
         # Weighted sampling
-        if N > target_count:
-            sample_indices = torch.multinomial(weights, target_count, replacement=False)
-            valid_coords = valid_coords[sample_indices]
-            valid_colors = valid_colors[sample_indices]
-            valid_normals = valid_normals[sample_indices]
-
-        return valid_coords, valid_colors, valid_normals
+        sample_indices = torch.arange(N, device=mask.device)
+        target_count = max(0, int(target_count))
+        if target_count == 0:
+            sample_indices = sample_indices[:0]
+        elif N > target_count:
+            if priority_mask is None:
+                sample_indices = torch.multinomial(weights, target_count, replacement=False)
+            else:
+                priority = priority_mask.reshape(-1)[mask_flat]
+                required = priority.nonzero(as_tuple=True)[0]
+                if len(required) > target_count:
+                    sample_indices = required[torch.randperm(len(required), device=mask.device)[:target_count]]
+                else:
+                    remaining = (~priority).nonzero(as_tuple=True)[0]
+                    extra = torch.multinomial(weights[remaining], target_count - len(required), replacement=False) if target_count > len(required) else remaining[:0]
+                    sample_indices = torch.cat((required, remaining[extra]))
+        result = (valid_coords[sample_indices], valid_colors[sample_indices], valid_normals[sample_indices])
+        return result + (mask_flat.nonzero(as_tuple=True)[0][sample_indices],) if return_indices else result
 
 
     @staticmethod
@@ -631,8 +643,8 @@ class GaussianModel(nn.Module):
         return cells.view(np.dtype([('x', np.int64), ('y', np.int64), ('z', np.int64)]))[:, 0]
 
     @torch.no_grad()
-    def filter_completion_candidates(self, xyz, voxel_size, origin=None, grid_max=None):
-        """每格保留一个候选，再排除已有有效 Gaussian 占据的格子。"""
+    def filter_completion_candidates(self, xyz, voxel_size, origin=None, grid_max=None, priority=None):
+        """普通候选按格去重并排除已有占用；缺失射线的核心候选优先保留。"""
         voxel_size = np.broadcast_to(np.asarray(voxel_size, dtype=np.float64), (3,)).copy()
         origin = np.zeros(3) if origin is None else np.asarray(origin, dtype=np.float64)
         xyz_cpu = xyz.detach().cpu().numpy().astype(np.float64)
@@ -641,10 +653,15 @@ class GaussianModel(nn.Module):
             grid_max = np.asarray(grid_max, dtype=np.float64)
             valid &= ((xyz_cpu >= origin) & (xyz_cpu <= grid_max)).all(axis=1)
         candidates = np.flatnonzero(valid)
+        priority = np.zeros(len(xyz_cpu), dtype=np.bool_) if priority is None else priority.detach().cpu().numpy().astype(np.bool_)
         keys = self._completion_voxel_keys(xyz_cpu[candidates], voxel_size, origin)
         order = np.random.permutation(len(candidates))
+        order = order[np.argsort(~priority[candidates[order]], kind='stable')]
         keys, first = np.unique(keys[order], return_index=True)
         candidates = candidates[order[first]]
+        # 不同缺失射线可落入同一个 3D 格子；每个目标选中的核心候选均保留。
+        candidates = np.concatenate((np.flatnonzero(valid & priority), candidates[~priority[candidates]]))
+        keys = self._completion_voxel_keys(xyz_cpu[candidates], voxel_size, origin)
         self.completion_stats['after_downsample'] = len(candidates)
         self.completion_stats['voxel_size'] = voxel_size.tolist()
         if not len(candidates):
@@ -674,9 +691,49 @@ class GaussianModel(nn.Module):
         positions = np.searchsorted(occupied, keys)
         covered = positions < len(occupied)
         covered[covered] = occupied[positions[covered]] == keys[covered]
+        covered &= ~priority[candidates]
         candidates = candidates[~covered]
         self.completion_stats['after_overlap'] = len(candidates)
         return torch.as_tensor(candidates, dtype=torch.long, device=xyz.device)
+
+    @staticmethod
+    def completion_target_results(missing_uv, core_radius=2, status='no_views'):
+        if missing_uv is None:
+            return []
+        return [{'uv': [int(u), int(v)], 'core_radius': int(core_radius), 'status': status,
+                 'valid_candidates': 0, 'selected_pixels': 0} for u, v in missing_uv]
+
+    def prepare_completion_core(self, mask, missing_uv, core_radius):
+        targets = self.completion_target_results(missing_uv, core_radius, 'no_valid_candidates')
+        self.completion_stats['targets'] = targets
+        priority = torch.zeros_like(mask)
+        if not targets:
+            return priority
+        mask_cpu = mask.detach().cpu().numpy()
+        height, width = mask.shape
+        for target in targets:
+            u, v = target['uv']
+            x0, x1 = max(0, u - core_radius), min(width, u + core_radius + 1)
+            y0, y1 = max(0, v - core_radius), min(height, v + core_radius + 1)
+            ys, xs = np.nonzero(mask_cpu[y0:y1, x0:x1])
+            target['valid_candidates'] = len(xs)
+            if len(xs):
+                xs, ys = xs + x0, ys + y0
+                closest = np.argmin((xs - u) ** 2 + (ys - v) ** 2)
+                priority[int(ys[closest]), int(xs[closest])] = True
+                target['status'] = 'filtered'
+        return priority
+
+    def finish_completion_targets(self, selected_mask):
+        selected = selected_mask.detach().cpu().numpy()
+        height, width = selected.shape
+        for target in self.completion_stats.get('targets', []):
+            u, v = target['uv']; radius = target['core_radius']
+            count = int(selected[max(0, v - radius):min(height, v + radius + 1),
+                                 max(0, u - radius):min(width, u + radius + 1)].sum())
+            target['selected_pixels'] = count
+            if count:
+                target['status'] = 'inserted'
 
     @torch.no_grad()
     def update_completion_occupancy(self, xyz):
@@ -686,7 +743,7 @@ class GaussianModel(nn.Module):
                                            cache['voxel_size'], cache['origin'])
         cache['keys'] = np.union1d(cache['keys'], keys)
 
-    def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, init_opacity=0.5, target_count=2000):
+    def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, init_opacity=0.5, target_count=2000, *, missing_uv=None, core_radius=2):
         # inverse project pixels into 3D scenes
         # K = viewpoint_cam.K
         # cam2world = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
@@ -774,24 +831,28 @@ class GaussianModel(nn.Module):
         # world_coordinates_3D_downsampled = world_coordinates_3D_downsampled[filter_mask_downsampled]
         # color_downsampled = gt_image_downsampled[filter_mask_downsampled]
 
+        priority_mask = self.prepare_completion_core(filter_mask, missing_uv, core_radius)
         candidate_indices = filter_mask.reshape(-1).nonzero(as_tuple=True)[0]
         if candidate_indices.numel() == 0:
             return
-        keep = self.filter_completion_candidates(world_coordinates_3D.reshape(-1, 3)[candidate_indices], voxel_size=0.1)
+        keep = self.filter_completion_candidates(world_coordinates_3D.reshape(-1, 3)[candidate_indices], voxel_size=0.1,
+                                                 priority=priority_mask.reshape(-1)[candidate_indices])
         filter_mask = torch.zeros_like(filter_mask)
         filter_mask.view(-1)[candidate_indices[keep]] = True
         if keep.numel() == 0:
             return
 
-        world_coordinates_3D_downsampled, color_downsampled, world_normal_downsampled = self.weighted_random_sampling(
+        world_coordinates_3D_downsampled, color_downsampled, world_normal_downsampled, selected_pixels = self.weighted_random_sampling(
             world_coords=world_coordinates_3D,
             colors=gt_image_permuted,
             normals=world_normal, 
             mask=filter_mask,
             acc=acc,
-            target_count=target_count
+            target_count=target_count, priority_mask=priority_mask, return_indices=True
         )
         self.completion_stats['after_sampling'] = world_coordinates_3D_downsampled.shape[0]
+        if selected_pixels.numel() == 0:
+            return
 
 
         # import open3d as o3d
@@ -879,6 +940,9 @@ class GaussianModel(nn.Module):
             # "semantic" : new_semantic,
         })
         self.update_completion_occupancy(fused_point_cloud)
+        selected_mask = torch.zeros_like(filter_mask)
+        selected_mask.view(-1)[selected_pixels] = True
+        self.finish_completion_targets(selected_mask)
 
     def visualize_gaussian_centers(self):
         import open3d as o3d

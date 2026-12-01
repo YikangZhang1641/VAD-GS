@@ -121,6 +121,9 @@ def record_completion(iteration, stage, view_id, model_name, model, points_befor
         record['sampling'] = sampling
         model.completion_stats = None
     sampling = sampling or {}
+    targets = sampling.get('targets', [])
+    record['target_counts'] = {status: sum(target['status'] == status for target in targets)
+                               for status in {target['status'] for target in targets}}
     with open(os.path.join(cfg.model_path, 'completion.jsonl'), 'a') as f:
         f.write(json.dumps(record) + '\n')
     tqdm.write(f"[Completion] iter={iteration:6d} stage={stage:<6} view={view_id:4d} "
@@ -129,6 +132,60 @@ def record_completion(iteration, stage, view_id, model_name, model, points_befor
                f"candidates={str(sampling.get('candidate_points', '-')):>8} "
                f"grid={str(sampling.get('after_downsample', '-')):>8} "
                f"novel={str(sampling.get('after_overlap', '-')):>8} trigger={'+'.join(triggers):<44}")
+
+
+def remember_completion_targets(pending, view_id, model_name, targets, sources, iteration):
+    group = pending.setdefault((view_id, model_name), {})
+    for target in targets:
+        group[tuple(target['uv'])] = dict(target, iteration=iteration, sources=sorted(map(int, sources)),
+                                        awaiting_verification=target['status'] == 'inserted',
+                                        skip_same_once=target['status'] != 'inserted')
+
+
+def completion_attempt_uv(pending, view_id, model_name, uv, sources, stack_id):
+    allowed = []
+    sources = sorted(map(int, sources))
+    for u, v in uv:
+        target = pending.get((view_id, model_name), {}).get((int(u), int(v)))
+        if target is not None:
+            if target['awaiting_verification']:
+                continue
+            if target['sources'] == sources:
+                if target.get('deferred_stack') == stack_id:
+                    continue
+                if target['skip_same_once']:
+                    target['skip_same_once'] = False
+                    target['deferred_stack'] = stack_id
+                    continue
+        allowed.append((u, v))
+    return np.asarray(allowed, dtype=np.int64).reshape(-1, 2)
+
+
+def verify_completion_targets(pending, view_id, model_name, uv, states, cache_iteration, train_stack_length, iteration):
+    observed = {tuple(map(int, pixel)): int(state) for pixel, state in zip(uv, states)}
+    results = []
+    group = pending.get((view_id, model_name), {})
+    for key, target in list(group.items()):
+        if cache_iteration < target['iteration'] + train_stack_length:
+            continue
+        state = observed.get(tuple(target['uv']), -1)
+        if state == 0:
+            results.append(dict(target, status='verified_covered', attempt_status=target['status'], attempt_iteration=target['iteration']))
+            del group[key]
+        elif target['awaiting_verification'] and target.get('checked_cache_iteration') != cache_iteration:
+            status = 'still_missing' if state == 1 else 'verification_unknown'
+            results.append(dict(target, status=status, attempt_status=target['status'], attempt_iteration=target['iteration']))
+            target['checked_cache_iteration'] = cache_iteration
+            if state == 1:
+                target['awaiting_verification'] = False
+                target['skip_same_once'] = True
+    if not group:
+        pending.pop((view_id, model_name), None)
+    if results:
+        record = {'iteration': iteration, 'view_id': view_id, 'model': model_name,
+                  'cache_iteration': cache_iteration, 'targets': results}
+        with open(os.path.join(cfg.model_path, 'completion_feedback.jsonl'), 'a') as handle:
+            handle.write(json.dumps(record) + '\n')
 
 
 def training():
@@ -244,6 +301,9 @@ def training():
     viewpoint_stack = None
     render_cache = {}
     next_render_cache = {}
+    render_cache_iterations = {}
+    next_render_cache_iterations = {}
+    completion_pending = {}
     for iteration in range(start_iter, training_args.iterations + 1):
 
         iter_start.record()
@@ -258,6 +318,8 @@ def training():
             # 当前轮只读取上一完整训练轮的结果，本轮渲染另存，避免混用新旧视角。
             render_cache = next_render_cache
             next_render_cache = {}
+            render_cache_iterations = next_render_cache_iterations
+            next_render_cache_iterations = {}
             # 优化和 prune 会改变占用；每轮清空，首次补全时按当前模型重建。
             for model_name in ['background'] + gaussians.obj_list:
                 getattr(gaussians, model_name)._completion_occupancy = None
@@ -316,7 +378,11 @@ def training():
         # render_cache[randidx]['depth'] /= render_cache[randidx]['acc'].clamp_min(1e-6)
         # # image, acc, viewspace_point_tensor, visibility_filter, radii = soft_render_pkg["rgb"], soft_render_pkg['acc'], soft_render_pkg["viewspace_points"], soft_render_pkg["visibility_filter"], soft_render_pkg["radii"]
         ####################################################
-        if view_stack_iter in propagation_stack_iters and randidx in render_cache:
+        verification_only = view_stack_iter not in propagation_stack_iters
+        pending_background_uv = [target['uv'] for target in completion_pending.get((current_view, 'background'), {}).values()
+                                 if target['awaiting_verification']
+                                 and render_cache_iterations.get(current_view, -1) >= target['iteration'] + train_stack_length]
+        if (not verification_only or pending_background_uv) and randidx in render_cache:
             completion_log_dir = os.path.join(cfg.model_path, 'log_images', 'completion', f'stack_{view_stack_iter:04d}')
             os.makedirs(completion_log_dir, exist_ok=True)
             completion_image_prefix = os.path.join(completion_log_dir, f'{iteration:06d}_view_{current_view:04d}')
@@ -336,18 +402,26 @@ def training():
                 max(1, radius_end_stack - radius_begin_stack), 0.0, 1.0)
             sample_radius = int(round(128 + (grid_size - 128) * completion_progress))
             background_mask_np = background_mask.detach().cpu().numpy()[0]
-            grid_origin_x, grid_origin_y = np.meshgrid(
-                np.arange(0, img_W, grid_size), np.arange(0, img_H, grid_size))
-            dx, dy = np.random.randint(0, grid_size, size=2)
-            sample_x = (grid_origin_x + dx).ravel()
-            sample_y = (grid_origin_y + dy).ravel()
-            inside = (sample_x < img_W) & (sample_y < img_H)
-            sample_x, sample_y = sample_x[inside], sample_y[inside]
-            valid = ~sky_mask[0, sample_y, sample_x].detach().cpu().numpy()
-            sample_x, sample_y = sample_x[valid], sample_y[valid]
-            if len(sample_x) > max_samples:
-                selected_id = np.random.choice(len(sample_x), max_samples, replace=False)
-                sample_x, sample_y = sample_x[selected_id], sample_y[selected_id]
+            if verification_only:
+                sample_x, sample_y = np.asarray(pending_background_uv, dtype=np.int64).T
+            else:
+                grid_origin_x, grid_origin_y = np.meshgrid(
+                    np.arange(0, img_W, grid_size), np.arange(0, img_H, grid_size))
+                dx, dy = np.random.randint(0, grid_size, size=2)
+                sample_x = (grid_origin_x + dx).ravel()
+                sample_y = (grid_origin_y + dy).ravel()
+                inside = (sample_x < img_W) & (sample_y < img_H)
+                sample_x, sample_y = sample_x[inside], sample_y[inside]
+                valid = ~sky_mask[0, sample_y, sample_x].detach().cpu().numpy()
+                sample_x, sample_y = sample_x[valid], sample_y[valid]
+                if len(sample_x) > max_samples:
+                    selected_id = np.random.choice(len(sample_x), max_samples, replace=False)
+                    sample_x, sample_y = sample_x[selected_id], sample_y[selected_id]
+                # 固定复查原缺失射线，避免每轮随机 offset 后丢失待验收的目标。
+                pending_uv = [target['uv'] for target in completion_pending.get((current_view, 'background'), {}).values()]
+                if pending_uv:
+                    sampled_uv = np.unique(np.concatenate((np.column_stack((sample_x, sample_y)), pending_uv)), axis=0)
+                    sample_x, sample_y = sampled_uv[:, 0], sampled_uv[:, 1]
             sample_background_np = background_mask_np[sample_y, sample_x]
             sample_background = torch.as_tensor(sample_background_np, device=image.device)
             # sample_dynamic_ids = dynamic_mask[:, sample_y, sample_x].detach().cpu().numpy()
@@ -355,7 +429,7 @@ def training():
             sample_vacancy_state = torch.full((len(sample_x),), -1, dtype=torch.int8, device=image.device)
             actor_sample_states = {}
 
-            _similarity = ssim(image, gt_image, mask=loss_mask)
+            _similarity = ssim(image, gt_image, mask=loss_mask) if not verification_only else None
 
             # 2. 背景分支：global 与静态区域检测 → local 二选一。
             if sample_background_np.any():
@@ -375,10 +449,10 @@ def training():
                         viewpoint_cam.guidance['bkgd_voxel'][0][sample_y, sample_x],
                         device=image.device, dtype=sample_depth.dtype)
 
-                    # TODO(depth): 非低 acc 点仍未验证渲染深度，0/NaN 会被判为未缺失。
+                    # 无有效渲染深度时保留未知，避免将待验收目标误判为已覆盖。
                     sample_voxel_comparable = sample_background & (sample_voxel_depth > 0) # & sample_render_valid
                     # 保留 voxel 是否存在的信息供视角选择，只对非低 acc 点进行深度比较。
-                    sample_voxel_check = sample_voxel_comparable & ~sample_low_acc
+                    sample_voxel_check = sample_voxel_comparable & ~sample_low_acc & torch.isfinite(sample_depth) & (sample_depth > 0)
                     sample_vacancy_state[sample_voxel_check] = (
                         sample_depth[sample_voxel_check] > sample_voxel_depth[sample_voxel_check] * 1.1
                     ).to(torch.int8)
@@ -463,6 +537,10 @@ def training():
                     sample_prior_not_missing = (sample_prior_consistent_votes >= 2) & (sample_prior_consistent_votes * 2 > sample_prior_valid_votes)
                     sample_vacancy_state[sample_prior_missing] = 1
                     sample_vacancy_state[sample_prior_not_missing] = 0
+                    verify_completion_targets(
+                        completion_pending, current_view, 'background', np.column_stack((sample_x, sample_y)),
+                        sample_vacancy_state.cpu().numpy(), render_cache_iterations.get(current_view, -1),
+                        train_stack_length, iteration)
 
                     # # Debug: 仅显示 prior 候选点（无 voxel 且 acc >= 0.5）；叉号颜色表示缓存 acc。
                     # debug_support = sample_prior_error_votes.cpu().numpy()
@@ -507,7 +585,7 @@ def training():
                     bg_unsupported_low_acc_ratio = (sample_background & ~sample_voxel_comparable & (sample_prior_valid_votes == 0) & (sample_acc < 0.8)).sum().float() / bg_count
 
                     # 2.2.1 整体过差时直接进行背景 global 补全。
-                    if _similarity < 0.6 or bg_missing_ratio > 0.3 or bg_unsupported_low_acc_ratio > 0.1:
+                    if not verification_only and (_similarity < 0.6 or bg_missing_ratio > 0.3 or bg_unsupported_low_acc_ratio > 0.1):
                         global_triggers = []
                         if _similarity < 0.6:
                             global_triggers.append('low_ssim')
@@ -522,7 +600,7 @@ def training():
                         record_completion(iteration, 'global', current_view, 'background',
                                           gaussians.background, points_before, triggers=global_triggers)
                     # 2.2.2 按静态 segment 汇集缺失点、选择视角并调用 reconstruct_local。
-                    elif not optim_args.skip_view_selection:
+                    elif not verification_only and not optim_args.skip_view_selection:
                         sampled_states = sample_vacancy_state.cpu().numpy()
                         sampled_has_voxel = sample_voxel_comparable.cpu().numpy()
                         sampled_low_acc = sample_low_acc.cpu().numpy()
@@ -551,8 +629,7 @@ def training():
                                     trellis_ref_src_views, _, _ = local_trellis.sample_viewset_from_obj_mask(
                                         current_view, voxel_selection, point_obs_ratio=0.5, N=4)
                                     trellis_ref_src_views = [current_view] + [int(v) for v in trellis_ref_src_views[1:] if v in sample_allowed_views]
-                                    if len(trellis_ref_src_views) >= 3:
-                                        segment_viewsets.append((trellis_ref_src_views, voxel_missing))
+                                    segment_viewsets.append((trellis_ref_src_views, voxel_missing))
 
                             prior_missing = segment_missing & ~sampled_has_voxel
                             if prior_missing.any():
@@ -561,11 +638,19 @@ def training():
                                 prior_ref_src_views, _ = local_trellis.sample_viewset_from_vggt_mask(
                                     current_view, prior_selection, viewpoint_cam, sample_voxel_info,
                                     point_obs_ratio=0.5, N=4, allowed_view_ids=train_view_ids)
-                                if len(prior_ref_src_views) >= 3:
-                                    segment_viewsets.append((prior_ref_src_views, prior_missing))
+                                segment_viewsets.append((prior_ref_src_views, prior_missing))
+
+                            if not segment_viewsets:
+                                segment_viewsets.append(([current_view], segment_missing))
 
                             # 两套视角暂分别调用；后续在此合并视角或划分补全区域。
                             for ref_src_views, missing_samples in segment_viewsets:
+                                missing_uv = completion_attempt_uv(
+                                    completion_pending, current_view, 'background',
+                                    np.column_stack((sample_x[missing_samples], sample_y[missing_samples])),
+                                    ref_src_views[1:], view_stack_iter)
+                                if not len(missing_uv):
+                                    continue
                                 local_triggers = []
                                 if (missing_samples & sampled_low_acc).any():
                                     local_triggers.append('low_acc')
@@ -576,18 +661,20 @@ def training():
                                 local_render_pkg = soft_render_pkg
                                 # 1125 暂时考虑只使用square mask和bkgd mask(只剔除sky与dynamic)，object mask只是用于统合视角集合的来源。
                                 points_before = gaussians.background.get_xyz.shape[0]
-                                reconstruct_local(
+                                target_results = reconstruct_local(
                                     ref_src_views, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                                     render_cache, mono_normal, local_render_pkg, reconstruction_mask=background_mask_np, #segment_mask,
-                                    missing_uv=np.column_stack((sample_x[missing_samples], sample_y[missing_samples])),
+                                    missing_uv=missing_uv,
                                     iteration=iteration, optim_args=optim_args, gt_image=gt_image,
                                     sky_mask=sky_mask, dynamic_mask=dynamic_mask, sample_radius=sample_radius)
+                                remember_completion_targets(completion_pending, current_view, 'background',
+                                                            target_results, ref_src_views[1:], iteration)
                                 record_completion(iteration, 'local', current_view, 'background',
                                                   gaussians.background, points_before, ref_src_views[1:], triggers=local_triggers)
 
             # 3. Actor 分支：独立 acc 检测 → 共视帧选择 → reconstruct_actor。
             # 与背景 global/local 分支平级；只渲染当前 actor 自身的 Gaussian。
-            if torch.any(dynamic_mask != 255):
+            if not verification_only and torch.any(dynamic_mask != 255):
                 actor_previous_include = list(gaussians.include_list)
                 actor_previous_camera = gaussians.viewpoint_camera
                 with torch.no_grad():
@@ -610,8 +697,14 @@ def training():
                             if actor_mask_area > 32:
                                 selected = torch.randperm(actor_mask_area, device=actor_x.device)[:32]
                                 actor_x, actor_y = actor_x[selected], actor_y[selected]
+                            pending_uv = [target['uv'] for target in completion_pending.get((current_view, obj_name), {}).values()]
+                            if pending_uv:
+                                pending_pixels = torch.as_tensor(pending_uv, device=actor_x.device)
+                                pixels = torch.unique(torch.cat((torch.stack((actor_x, actor_y), dim=1), pending_pixels)), dim=0)
+                                pixels = pixels[actor_mask[pixels[:, 1], pixels[:, 0]]]
+                                actor_x, actor_y = pixels[:, 0], pixels[:, 1]
                             # 按 mask 面积与全部采样点数确定半径，随补全进度缩小。
-                            actor_spacing = np.sqrt(actor_mask_area / actor_x.numel())
+                            actor_spacing = np.sqrt(actor_mask_area / min(32, actor_mask_area))
                             actor_sample_radius = int(np.clip(round(actor_spacing * (1.0 - 0.5 * completion_progress)), 4, 32))
                             obj_render_pkg = gaussians_renderer.render_kernel(viewpoint_cam, gaussians)
                             actor_acc = obj_render_pkg["acc"][0, actor_y, actor_x]
@@ -619,6 +712,9 @@ def training():
                             actor_x_np, actor_y_np = actor_x.cpu().numpy(), actor_y.cpu().numpy()
                             actor_states_np = actor_states.cpu().numpy()
                             actor_sample_states[dynamic_id] = (actor_x_np, actor_y_np, actor_states_np, actor_sample_radius)
+                            verify_completion_targets(
+                                completion_pending, current_view, obj_name, np.column_stack((actor_x_np, actor_y_np)),
+                                actor_states_np, iteration, train_stack_length, iteration)
                             actor_missing = actor_states_np == 1
                             if actor_missing.sum() < 1 or optim_args.skip_view_selection:
                                 continue
@@ -650,58 +746,64 @@ def training():
                                     abs(viewpoint_full_stack[v].meta['frame_idx'] - viewpoint_cam.meta['frame_idx']),
                                     -obj_views[v][0]))
                                 ref_src_views.extend(fallback_views[:5 - len(ref_src_views)])
-                            if len(ref_src_views) < 3:
+                            missing_uv = completion_attempt_uv(
+                                completion_pending, current_view, obj_name,
+                                np.column_stack((actor_x_np[actor_missing], actor_y_np[actor_missing])),
+                                ref_src_views[1:], view_stack_iter)
+                            if not len(missing_uv):
                                 continue
-
                             points_before = obj_model.get_xyz.shape[0]
-                            reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians, gaussians_renderer, 
+                            target_results = reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians, gaussians_renderer, 
                                 iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, obj_render_pkg, sample_radius=actor_sample_radius,
-                                missing_uv=np.column_stack((actor_x_np[actor_missing], actor_y_np[actor_missing]))
+                                missing_uv=missing_uv
                             )
+                            remember_completion_targets(completion_pending, current_view, obj_name,
+                                                        target_results, ref_src_views[1:], iteration)
                             record_completion(iteration, 'actor', current_view, obj_name,
                                               obj_model, points_before, ref_src_views[1:], triggers=['low_actor_acc'])
                     finally:
                         gaussians.set_visibility(actor_previous_include)
                         gaussians.parse_camera(actor_previous_camera)
 
-            # 4. 每个检测轮左右拼接检测状态与本视角实际入点的投影，保存一张图。
-            # 圆圈为背景、方框为 actor；重叠 actor 分别绘制。
-            fig, axes = plt.subplots(1, 2, figsize=(28, 8))
-            ax = axes[0]
-            ax.imshow(image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
-            debug_states = sample_vacancy_state.cpu().numpy()
-            debug_groups = [('background', sample_x[sample_background_np], sample_y[sample_background_np], debug_states[sample_background_np], 'o')]
-            debug_groups += [(f'obj_{actor_id:03d} (r={radius})', xs, ys, states, 's')
-                                for actor_id, (xs, ys, states, radius) in actor_sample_states.items()]
-            # 红色半透明区域为 actor 缺失采样点的方形邻域，并裁剪到该 actor mask。
-            debug_actor_region = np.zeros((img_H, img_W), dtype=np.bool_)
-            for actor_id, (xs, ys, states, radius) in actor_sample_states.items():
-                square_region = np.zeros_like(debug_actor_region)
-                for u, v in zip(xs[states == 1], ys[states == 1]):
-                    square_region[max(0, v - radius):min(img_H, v + radius),
-                                    max(0, u - radius):min(img_W, u + radius)] = True
-                debug_actor_region |= square_region & torch.any(dynamic_mask == actor_id, dim=0).cpu().numpy() & ~sky_mask[0].cpu().numpy()
-            debug_overlay = np.zeros((img_H, img_W, 4))
-            debug_overlay[debug_actor_region] = [1., 0., 0., 0.2]
-            ax.imshow(debug_overlay)
-            # 缺失状态最后绘制，防止重叠 actor 的健康标记遮住缺失标记。
-            for state, label, color in [(-1, 'Unknown', 'yellow'), (0, 'Covered', 'lime'), (1, 'Missing', 'red')]:
-                for name, xs, ys, states, marker in debug_groups:
-                    pick = states == state
-                    if pick.any():
-                        ax.scatter(xs[pick], ys[pick], marker=marker, s=55,
-                                    facecolors='none', edgecolors=color, linewidths=1.3,
-                                    label=f'{name} {label}: {pick.sum()}')
-            ax.set_title(f'Vacancy | View {current_view} | Iteration {iteration} | background radius {sample_radius}')
-            ax.legend(fontsize=8)
-            ax.set_axis_off()
-            plot_densification_projection(
-                viewpoint_cam, gaussians, completion_points_before, image,
-                axes[1], iteration=iteration)
-            fig.tight_layout()
-            # plt.show()
-            fig.savefig(f'{completion_image_prefix}.jpg', dpi=120)
-            plt.close(fig)
+            if not verification_only:
+                # 4. 每个检测轮左右拼接检测状态与本视角实际入点的投影，保存一张图。
+                # 圆圈为背景、方框为 actor；重叠 actor 分别绘制。
+                fig, axes = plt.subplots(1, 2, figsize=(28, 8))
+                ax = axes[0]
+                ax.imshow(image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
+                debug_states = sample_vacancy_state.cpu().numpy()
+                debug_groups = [('background', sample_x[sample_background_np], sample_y[sample_background_np], debug_states[sample_background_np], 'o')]
+                debug_groups += [(f'obj_{actor_id:03d} (r={radius})', xs, ys, states, 's')
+                                    for actor_id, (xs, ys, states, radius) in actor_sample_states.items()]
+                # 红色半透明区域为 actor 缺失采样点的方形邻域，并裁剪到该 actor mask。
+                debug_actor_region = np.zeros((img_H, img_W), dtype=np.bool_)
+                for actor_id, (xs, ys, states, radius) in actor_sample_states.items():
+                    square_region = np.zeros_like(debug_actor_region)
+                    for u, v in zip(xs[states == 1], ys[states == 1]):
+                        square_region[max(0, v - radius):min(img_H, v + radius),
+                                        max(0, u - radius):min(img_W, u + radius)] = True
+                    debug_actor_region |= square_region & torch.any(dynamic_mask == actor_id, dim=0).cpu().numpy() & ~sky_mask[0].cpu().numpy()
+                debug_overlay = np.zeros((img_H, img_W, 4))
+                debug_overlay[debug_actor_region] = [1., 0., 0., 0.2]
+                ax.imshow(debug_overlay)
+                # 缺失状态最后绘制，防止重叠 actor 的健康标记遮住缺失标记。
+                for state, label, color in [(-1, 'Unknown', 'yellow'), (0, 'Covered', 'lime'), (1, 'Missing', 'red')]:
+                    for name, xs, ys, states, marker in debug_groups:
+                        pick = states == state
+                        if pick.any():
+                            ax.scatter(xs[pick], ys[pick], marker=marker, s=55,
+                                        facecolors='none', edgecolors=color, linewidths=1.3,
+                                        label=f'{name} {label}: {pick.sum()}')
+                ax.set_title(f'Vacancy | View {current_view} | Iteration {iteration} | background radius {sample_radius}')
+                ax.legend(fontsize=8)
+                ax.set_axis_off()
+                plot_densification_projection(
+                    viewpoint_cam, gaussians, completion_points_before, image,
+                    axes[1], iteration=iteration)
+                fig.tight_layout()
+                # plt.show()
+                fig.savefig(f'{completion_image_prefix}.jpg', dpi=120)
+                plt.close(fig)
 
 
         voxel_depth_value, voxel_depth_source, mask_visible, uvs = viewpoint_cam.guidance["bkgd_voxel"]
@@ -735,6 +837,7 @@ def training():
             for key in ('rgb', 'depth', 'normals', 'acc')}
         # 仅在独立缓存中归一化深度，供下一轮的检测、传播和深度误差比较使用。
         next_render_cache[randidx]['depth'] /= next_render_cache[randidx]['acc'].clamp_min(1e-6)
+        next_render_cache_iterations[randidx] = iteration
         image, acc, viewspace_point_tensor, visibility_filter, radii = soft_render_pkg["rgb"], soft_render_pkg['acc'], soft_render_pkg["viewspace_points"], soft_render_pkg["visibility_filter"], soft_render_pkg["radii"]
 
         scalar_dict = dict()
