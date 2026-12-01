@@ -274,6 +274,12 @@ def training():
         # # image, acc, viewspace_point_tensor, visibility_filter, radii = soft_render_pkg["rgb"], soft_render_pkg['acc'], soft_render_pkg["viewspace_points"], soft_render_pkg["visibility_filter"], soft_render_pkg["radii"]
         ####################################################
         if view_stack_iter % optim_args.propagation_interval == 0 and iteration > optim_args.propagated_iteration_begin and iteration < optim_args.propagated_iteration_end and randidx in render_cache:
+            completion_log_dir = os.path.join(cfg.model_path, 'log_images', 'completion', f'stack_{view_stack_iter:04d}')
+            os.makedirs(completion_log_dir, exist_ok=True)
+            completion_image_prefix = os.path.join(completion_log_dir, f'{iteration:06d}_view_{current_view:04d}')
+            completion_points_before = {
+                name: getattr(gaussians, name)._xyz.shape[0]
+                for name in ['background'] + gaussians.obj_list}
             soft_render_pkg = {key: value.to(gt_image.device) for key, value in render_cache[randidx].items()}
             image = soft_render_pkg["rgb"]
             acc = soft_render_pkg['acc']
@@ -613,38 +619,45 @@ def training():
                         gaussians.set_visibility(actor_previous_include)
                         gaussians.parse_camera(actor_previous_camera)
 
-            # # 4. 统一可视化：两个分支结束后绘制；纯背景视角也可使用。
-            # # 圆圈为背景、方框为 actor；重叠 actor 分别绘制。
-            # fig, ax = plt.subplots(figsize=(14, 8))
-            # ax.imshow(gt_image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
-            # debug_states = sample_vacancy_state.cpu().numpy()
-            # debug_groups = [('background', sample_x[sample_background_np], sample_y[sample_background_np], debug_states[sample_background_np], 'o')]
-            # debug_groups += [(f'obj_{actor_id:03d} (r={radius})', xs, ys, states, 's')
-            #                     for actor_id, (xs, ys, states, radius) in actor_sample_states.items()]
-            # # 红色半透明区域为 actor 缺失采样点的方形邻域，并裁剪到该 actor mask。
-            # debug_actor_region = np.zeros((img_H, img_W), dtype=np.bool_)
-            # for actor_id, (xs, ys, states, radius) in actor_sample_states.items():
-            #     square_region = np.zeros_like(debug_actor_region)
-            #     for u, v in zip(xs[states == 1], ys[states == 1]):
-            #         square_region[max(0, v - radius):min(img_H, v + radius),
-            #                         max(0, u - radius):min(img_W, u + radius)] = True
-            #     debug_actor_region |= square_region & torch.any(dynamic_mask == actor_id, dim=0).cpu().numpy() & ~sky_mask[0].cpu().numpy()
-            # debug_overlay = np.zeros((img_H, img_W, 4))
-            # debug_overlay[debug_actor_region] = [1., 0., 0., 0.2]
-            # ax.imshow(debug_overlay)
-            # # 缺失状态最后绘制，防止重叠 actor 的健康标记遮住缺失标记。
-            # for state, label, color in [(-1, 'Unknown', 'yellow'), (0, 'Covered', 'lime'), (1, 'Missing', 'red')]:
-            #     for name, xs, ys, states, marker in debug_groups:
-            #         pick = states == state
-            #         if pick.any():
-            #             ax.scatter(xs[pick], ys[pick], marker=marker, s=55,
-            #                         facecolors='none', edgecolors=color, linewidths=1.3,
-            #                         label=f'{name} {label}: {pick.sum()}')
-            # ax.set_title(f'Vacancy | View {current_view} | Iteration {iteration} | background radius {sample_radius}')
-            # ax.legend(fontsize=8)
-            # ax.set_axis_off()
-            # fig.tight_layout()
+            # 4. 每个检测轮左右拼接检测状态与本视角实际入点的投影，保存一张图。
+            # 圆圈为背景、方框为 actor；重叠 actor 分别绘制。
+            fig, axes = plt.subplots(1, 2, figsize=(28, 8))
+            ax = axes[0]
+            ax.imshow(image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
+            debug_states = sample_vacancy_state.cpu().numpy()
+            debug_groups = [('background', sample_x[sample_background_np], sample_y[sample_background_np], debug_states[sample_background_np], 'o')]
+            debug_groups += [(f'obj_{actor_id:03d} (r={radius})', xs, ys, states, 's')
+                                for actor_id, (xs, ys, states, radius) in actor_sample_states.items()]
+            # 红色半透明区域为 actor 缺失采样点的方形邻域，并裁剪到该 actor mask。
+            debug_actor_region = np.zeros((img_H, img_W), dtype=np.bool_)
+            for actor_id, (xs, ys, states, radius) in actor_sample_states.items():
+                square_region = np.zeros_like(debug_actor_region)
+                for u, v in zip(xs[states == 1], ys[states == 1]):
+                    square_region[max(0, v - radius):min(img_H, v + radius),
+                                    max(0, u - radius):min(img_W, u + radius)] = True
+                debug_actor_region |= square_region & torch.any(dynamic_mask == actor_id, dim=0).cpu().numpy() & ~sky_mask[0].cpu().numpy()
+            debug_overlay = np.zeros((img_H, img_W, 4))
+            debug_overlay[debug_actor_region] = [1., 0., 0., 0.2]
+            ax.imshow(debug_overlay)
+            # 缺失状态最后绘制，防止重叠 actor 的健康标记遮住缺失标记。
+            for state, label, color in [(-1, 'Unknown', 'yellow'), (0, 'Covered', 'lime'), (1, 'Missing', 'red')]:
+                for name, xs, ys, states, marker in debug_groups:
+                    pick = states == state
+                    if pick.any():
+                        ax.scatter(xs[pick], ys[pick], marker=marker, s=55,
+                                    facecolors='none', edgecolors=color, linewidths=1.3,
+                                    label=f'{name} {label}: {pick.sum()}')
+            ax.set_title(f'Vacancy | View {current_view} | Iteration {iteration} | background radius {sample_radius}')
+            ax.legend(fontsize=8)
+            ax.set_axis_off()
+            plot_densification_projection(
+                viewpoint_cam, gaussians, completion_points_before, image,
+                axes[1], iteration=iteration)
+            fig.tight_layout()
             # plt.show()
+            fig.savefig(f'{completion_image_prefix}.jpg', dpi=120)
+            plt.close(fig)
+
 
         voxel_depth_value, voxel_depth_source, mask_visible, uvs = viewpoint_cam.guidance["bkgd_voxel"]
         voxel_depth_tensor = torch.from_numpy(voxel_depth_value).cuda()

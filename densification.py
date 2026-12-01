@@ -5,6 +5,43 @@ from lib.models.mvs import depth_propagation, check_geometric_consistency, get_a
 
 
 @torch.no_grad()
+def plot_densification_projection(viewpoint_cam, gaussians, points_before, gt_image, ax, *, iteration):
+    """Project only the Gaussian centers actually appended by this reference view's completion."""
+    ax.imshow(gt_image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
+    added_total = 0
+    for index, (model_name, count_before) in enumerate(points_before.items()):
+        model = getattr(gaussians, model_name)
+        xyz = model._xyz[count_before:].detach()
+        added = xyz.shape[0]
+        added_total += added
+        if added == 0:
+            continue
+        if model_name != 'background':
+            o2w = get_actor_pose_world(gaussians.actor_pose, model.track_id, viewpoint_cam).to(xyz)
+            xyz = xyz @ o2w[:3, :3].T + o2w[:3, 3]
+        w2c = viewpoint_cam.world_view_transform.T.to(xyz)
+        camera_xyz = xyz @ w2c[:3, :3].T + w2c[:3, 3]
+        in_front = torch.isfinite(camera_xyz).all(dim=1) & (camera_xyz[:, 2] > 1e-6)
+        projected = camera_xyz[in_front] @ viewpoint_cam.K.to(xyz).T
+        uv = projected[:, :2] / projected[:, 2:3]
+        inside = (torch.isfinite(uv).all(dim=1)
+                  & (uv[:, 0] >= 0) & (uv[:, 0] < viewpoint_cam.image_width)
+                  & (uv[:, 1] >= 0) & (uv[:, 1] < viewpoint_cam.image_height))
+        uv = uv[inside].cpu().numpy()
+        color = 'deepskyblue' if model_name == 'background' else plt.get_cmap('tab10')(index % 10)
+        ax.scatter(uv[:, 0], uv[:, 1], s=3, color=color, alpha=0.65, linewidths=0,
+                   label=f'{model_name}: {added} added, {len(uv)} in frame')
+    if added_total:
+        ax.legend(fontsize=8)
+    else:
+        ax.text(0.02, 0.98, 'No points added', transform=ax.transAxes, va='top',
+                color='white', bbox=dict(facecolor='black', alpha=0.6))
+    ax.set_title(f'Actual added Gaussian centers | View {viewpoint_cam.id} | Iteration {iteration} | {added_total} added')
+    ax.set_xlim(-0.5, viewpoint_cam.image_width - 0.5)
+    ax.set_ylim(viewpoint_cam.image_height - 0.5, -0.5)
+    ax.set_axis_off()
+
+@torch.no_grad()
 def reconstruct_global(viewpoint_cam, viewpoint_full_stack, dataset, gaussians, render_cache,
                        cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg):
     """Complete the reference background using the previous training stack's render cache."""
