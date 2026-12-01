@@ -50,6 +50,8 @@ class GaussianModel(nn.Module):
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
+        self._completion_occupancy = None
+        self.completion_stats = None
         self.setup_functions()
     
     def create_from_pcd(self, pcd : BasicPointCloud, spatial_lr_scale : float, N_views: np.array):
@@ -622,12 +624,76 @@ class GaussianModel(nn.Module):
         return valid_coords, valid_colors, valid_normals
 
 
+    @staticmethod
+    def _completion_voxel_keys(xyz, voxel_size, origin):
+        # 三个 int64 组成精确键，避免空间哈希碰撞；CPU 上按字典序查询。
+        cells = np.ascontiguousarray(np.floor((xyz - origin) / voxel_size), dtype=np.int64)
+        return cells.view(np.dtype([('x', np.int64), ('y', np.int64), ('z', np.int64)]))[:, 0]
+
+    @torch.no_grad()
+    def filter_completion_candidates(self, xyz, voxel_size, origin=None, grid_max=None):
+        """每格保留一个候选，再排除已有有效 Gaussian 占据的格子。"""
+        voxel_size = np.broadcast_to(np.asarray(voxel_size, dtype=np.float64), (3,)).copy()
+        origin = np.zeros(3) if origin is None else np.asarray(origin, dtype=np.float64)
+        xyz_cpu = xyz.detach().cpu().numpy().astype(np.float64)
+        valid = np.isfinite(xyz_cpu).all(axis=1)
+        if grid_max is not None:
+            grid_max = np.asarray(grid_max, dtype=np.float64)
+            valid &= ((xyz_cpu >= origin) & (xyz_cpu <= grid_max)).all(axis=1)
+        candidates = np.flatnonzero(valid)
+        keys = self._completion_voxel_keys(xyz_cpu[candidates], voxel_size, origin)
+        order = np.random.permutation(len(candidates))
+        keys, first = np.unique(keys[order], return_index=True)
+        candidates = candidates[order[first]]
+        self.completion_stats['after_downsample'] = len(candidates)
+        self.completion_stats['voxel_size'] = voxel_size.tolist()
+        if not len(candidates):
+            self.completion_stats['after_overlap'] = 0
+            return torch.empty(0, dtype=torch.long, device=xyz.device)
+
+        cache = self._completion_occupancy
+        if cache is None or not np.array_equal(cache['voxel_size'], voxel_size) or not np.array_equal(cache['origin'], origin):
+            occupied = []
+            # 分块构建占用表，不产生全场景逐点距离矩阵或持久 GPU 缓存。
+            for start in range(0, self._xyz.shape[0], 262144):
+                existing = self._xyz[start:start + 262144].detach()
+                opacity = self.opacity_activation(self._opacity[start:start + 262144].detach()).flatten()
+                scaling = self.scaling_activation(self._scaling[start:start + 262144].detach())
+                reliable = (torch.isfinite(existing).all(dim=1) & (opacity >= 0.1)
+                            & torch.isfinite(scaling).all(dim=1)
+                            & ((scaling >= float(voxel_size.min() * 0.25)).sum(dim=1) >= 2))
+                existing_cpu = existing[reliable].cpu().numpy().astype(np.float64)
+                if grid_max is not None:
+                    existing_cpu = existing_cpu[((existing_cpu >= origin) & (existing_cpu <= grid_max)).all(axis=1)]
+                occupied.append(np.unique(self._completion_voxel_keys(existing_cpu, voxel_size, origin)))
+            occupied = np.unique(np.concatenate(occupied)) if occupied else keys[:0]
+            cache = {'voxel_size': voxel_size, 'origin': origin.copy(), 'keys': occupied}
+            self._completion_occupancy = cache
+
+        occupied = cache['keys']
+        positions = np.searchsorted(occupied, keys)
+        covered = positions < len(occupied)
+        covered[covered] = occupied[positions[covered]] == keys[covered]
+        candidates = candidates[~covered]
+        self.completion_stats['after_overlap'] = len(candidates)
+        return torch.as_tensor(candidates, dtype=torch.long, device=xyz.device)
+
+    @torch.no_grad()
+    def update_completion_occupancy(self, xyz):
+        # 只登记实际入点；即使初始化透明度低，本窗口也不在同格反复补点。
+        cache = self._completion_occupancy
+        keys = self._completion_voxel_keys(xyz.detach().cpu().numpy().astype(np.float64),
+                                           cache['voxel_size'], cache['origin'])
+        cache['keys'] = np.union1d(cache['keys'], keys)
+
     def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, init_opacity=0.5, target_count=2000):
         # inverse project pixels into 3D scenes
         # K = viewpoint_cam.K
         # cam2world = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
 
         height, width = propagated_depth.shape
+        self.completion_stats = {'candidate_points': int(filter_mask.sum()), 'after_downsample': 0,
+                                 'after_overlap': 0, 'after_sampling': 0}
         y, x = torch.meshgrid(torch.arange(0, height), torch.arange(0, width))
         coordinates = torch.stack([x.to(propagated_depth.device), y.to(propagated_depth.device), torch.ones_like(propagated_depth)], dim=-1)
         coordinates = coordinates.view(-1, 3).to(K.device).to(torch.float32)
@@ -708,6 +774,15 @@ class GaussianModel(nn.Module):
         # world_coordinates_3D_downsampled = world_coordinates_3D_downsampled[filter_mask_downsampled]
         # color_downsampled = gt_image_downsampled[filter_mask_downsampled]
 
+        candidate_indices = filter_mask.reshape(-1).nonzero(as_tuple=True)[0]
+        if candidate_indices.numel() == 0:
+            return
+        keep = self.filter_completion_candidates(world_coordinates_3D.reshape(-1, 3)[candidate_indices], voxel_size=0.1)
+        filter_mask = torch.zeros_like(filter_mask)
+        filter_mask.view(-1)[candidate_indices[keep]] = True
+        if keep.numel() == 0:
+            return
+
         world_coordinates_3D_downsampled, color_downsampled, world_normal_downsampled = self.weighted_random_sampling(
             world_coords=world_coordinates_3D,
             colors=gt_image_permuted,
@@ -716,6 +791,7 @@ class GaussianModel(nn.Module):
             acc=acc,
             target_count=target_count
         )
+        self.completion_stats['after_sampling'] = world_coordinates_3D_downsampled.shape[0]
 
 
         # import open3d as o3d
@@ -802,6 +878,7 @@ class GaussianModel(nn.Module):
             "rotation" : new_rotation,
             # "semantic" : new_semantic,
         })
+        self.update_completion_occupancy(fused_point_cloud)
 
     def visualize_gaussian_centers(self):
         import open3d as o3d

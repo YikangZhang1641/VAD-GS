@@ -116,11 +116,19 @@ def record_completion(iteration, stage, view_id, model_name, model, points_befor
     }
     if source_views is not None:
         record['source_views'] = [int(v) for v in source_views]
+    sampling = model.completion_stats
+    if sampling is not None:
+        record['sampling'] = sampling
+        model.completion_stats = None
+    sampling = sampling or {}
     with open(os.path.join(cfg.model_path, 'completion.jsonl'), 'a') as f:
         f.write(json.dumps(record) + '\n')
     tqdm.write(f"[Completion] iter={iteration:6d} stage={stage:<6} view={view_id:4d} "
                f"model={model_name:<10} added={record['points_added']:8d} "
-               f"points={points_before:9d}->{points_after:9d} trigger={'+'.join(triggers):<44}")
+               f"points={points_before:9d}->{points_after:9d} "
+               f"candidates={str(sampling.get('candidate_points', '-')):>8} "
+               f"grid={str(sampling.get('after_downsample', '-')):>8} "
+               f"novel={str(sampling.get('after_overlap', '-')):>8} trigger={'+'.join(triggers):<44}")
 
 
 def training():
@@ -250,6 +258,9 @@ def training():
             # 当前轮只读取上一完整训练轮的结果，本轮渲染另存，避免混用新旧视角。
             render_cache = next_render_cache
             next_render_cache = {}
+            # 优化和 prune 会改变占用；每轮清空，首次补全时按当前模型重建。
+            for model_name in ['background'] + gaussians.obj_list:
+                getattr(gaussians, model_name)._completion_occupancy = None
             viewpoint_stack = scene.getTrainCameras().copy()
             view_stack_iter += 1
         # only for debug. 后续关闭

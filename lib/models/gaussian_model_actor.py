@@ -342,6 +342,8 @@ class GaussianModelActor(GaussianModel):
         
     def densify_from_depth_propagation(self, K, cam2target, propagated_depth, propagated_normal, filter_mask, acc, gt_image, obj_rots, obj_trans, init_opacity=0.5, target_count=1000):
         # inverse project pixels into 3D scenes
+        self.completion_stats = {'candidate_points': int(filter_mask.sum()), 'after_downsample': 0,
+                                 'after_overlap': 0, 'after_sampling': 0}
 
         # Get the shape of the depth image
         height, width = propagated_depth.shape
@@ -416,6 +418,7 @@ class GaussianModelActor(GaussianModel):
 
         inside_bbox = ((object_coordinates_3D >= self.min_xyz) & (object_coordinates_3D <= self.max_xyz)).all(dim=-1)
         filter_mask = filter_mask & inside_bbox
+        self.completion_stats['after_bbox'] = int(filter_mask.sum())
 
         # 物体局部 3D 网格：每个有候选点的格子随机保留一点，再由下方采样限制总量。
         use_grid_sampling = True
@@ -445,6 +448,19 @@ class GaussianModelActor(GaussianModel):
         if not filter_mask.any():
             return
 
+        candidate_indices = filter_mask.reshape(-1).nonzero(as_tuple=True)[0]
+        # 与已有 actor 比较时使用同一 object 坐标网格，补点后立即登记占用。
+        grid_min_cpu = (grid_min if use_grid_sampling else self.min_xyz).detach().cpu().numpy()
+        grid_max_cpu = (grid_max if use_grid_sampling else self.max_xyz).detach().cpu().numpy()
+        keep = self.filter_completion_candidates(
+            object_coordinates_3D.reshape(-1, 3)[candidate_indices],
+            voxel_size=(grid_max_cpu - grid_min_cpu) / grid_resolution,
+            origin=grid_min_cpu, grid_max=grid_max_cpu)
+        filter_mask = torch.zeros_like(filter_mask)
+        filter_mask.view(-1)[candidate_indices[keep]] = True
+        if keep.numel() == 0:
+            return
+
         # object_coordinates_3D_downsampled = object_coordinates_3D[::8, ::8]
         # filter_mask_downsampled = filter_mask[::8, ::8]
         # gt_image_downsampled = gt_image.permute(1, 2, 0)[::8, ::8]
@@ -455,6 +471,7 @@ class GaussianModelActor(GaussianModel):
         object_coordinates_3D_downsampled = object_coordinates_3D[filter_mask]
         color_downsampled = gt_image_permuted[filter_mask]
         object_normal_downsampled = obj_normal[filter_mask]
+        self.completion_stats['after_sampling'] = object_coordinates_3D_downsampled.shape[0]
         
         # object_coordinates_3D_downsampled, color_downsampled, object_normal_downsampled = self.weighted_random_sampling(
         #     world_coords=object_coordinates_3D,
@@ -556,6 +573,7 @@ class GaussianModelActor(GaussianModel):
             "rotation" : new_rotation,
             # "semantic" : new_semantic,
         })
+        self.update_completion_occupancy(fused_point_cloud)
 
 
                             
