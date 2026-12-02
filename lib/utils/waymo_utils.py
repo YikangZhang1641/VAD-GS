@@ -653,7 +653,8 @@ def generate_dataparser_outputs(
         points_colmap_rgb = points_colmap_rgb / 255.
         colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
 
-        _mask = points_colmap_error[:, 0] < 0.6
+        observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
+        _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
         points_colmap_xyz = points_colmap_xyz[_mask]
         points_colmap_rgb = points_colmap_rgb[_mask]
         points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
