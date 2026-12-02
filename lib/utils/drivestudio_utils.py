@@ -1010,8 +1010,8 @@ def generate_dataparser_outputs(
 
         # combine SfM pointcloud with LiDAR pointcloud
         try:
+            points_colmap_mask = np.ones(points_colmap_xyz.shape[0], dtype=np.bool_)
             if cfg.data.filter_colmap:
-                points_colmap_mask = np.ones(points_colmap_xyz.shape[0], dtype=np.bool_)
                 for i, ext in enumerate(exts):
                     # if frames_idx[i] not in train_frames:
                     #     continue
@@ -1024,9 +1024,10 @@ def generate_dataparser_outputs(
                 mask = points_colmap_dist < 2 * sphere_radius
                 points_colmap_mask = np.logical_and(points_colmap_mask, mask)     
 
-                points_colmap_xyz = points_colmap_xyz[points_colmap_mask]
-                points_colmap_rgb = points_colmap_rgb[points_colmap_mask]
-                
+            colmap_view_to_scene_view = {
+                f'cam_{cam}/{os.path.basename(image_filename).split("_")[0]}.png': view_id
+                for view_id, (image_filename, cam) in enumerate(zip(image_filenames, cams))
+            }
             for p3d_colmap_id in range(len(points_colmap_tracks)):
                 if not points_colmap_mask[p3d_colmap_id]:
                     continue
@@ -1038,25 +1039,29 @@ def generate_dataparser_outputs(
                 
                 for track_id in range(len(p_tracks)):
                     colmap_view_id = p_tracks[track_id][0] # colmap计数，cam0 (1-199), cam1 (200-398), cam2 (399-597)
+                    _my_view_id = colmap_view_to_scene_view.get(colmap_images[colmap_view_id].name)
+                    if _my_view_id is None:
+                        continue
                     point2d_id = p_tracks[track_id][1] 
                     v, u = colmap_images[colmap_view_id].xys[point2d_id].astype(np.int16)
                     
-                    _cam_id = (colmap_view_id - 1) // num_frames
-                    _stamp_id = (colmap_view_id - 1) % num_frames
-                    _my_view_id = _stamp_id * num_cameras + _cam_id
+                    p_n = normals_world_all[_my_view_id][u, v]
+                    # xyzs_voxel.append(   points_colmap_xyz[p3d_colmap_id])
+                    # rgbs_voxel.append(   points_colmap_rgb[p3d_colmap_id])
+                    # views_voxel.append(  _my_view_id ) # zyk: colmap id starts from 1, while lidar starts from 0
+                    views_voxel[_my_view_id] = True
+                    normals_voxel.append(p_n)
 
-                    if start_frame <= _stamp_id <= end_frame:  
-                        p_n = normals_world_all[_my_view_id][u, v]
-                        # xyzs_voxel.append(   points_colmap_xyz[p3d_colmap_id])
-                        # rgbs_voxel.append(   points_colmap_rgb[p3d_colmap_id])
-                        # views_voxel.append(  _my_view_id ) # zyk: colmap id starts from 1, while lidar starts from 0
-                        views_voxel[_my_view_id] = True
-                        normals_voxel.append(p_n)        
+                if not normals_voxel:
+                    points_colmap_mask[p3d_colmap_id] = False
+                    continue
 
                 views_for_voxels.append(views_voxel)
                 normals_for_voxels.append(np.mean(np.array(normals_voxel).reshape(-1, 3), axis=0))
 
         
+            points_colmap_xyz = points_colmap_xyz[points_colmap_mask]
+            points_colmap_rgb = points_colmap_rgb[points_colmap_mask]
             points_bkgd_xyz = np.concatenate([np.array(downsample_outlier_pcd.points), points_colmap_xyz], axis=0) 
             points_bkgd_rgb = np.concatenate([np.array(downsample_outlier_pcd.colors), points_colmap_rgb], axis=0)
         except:
