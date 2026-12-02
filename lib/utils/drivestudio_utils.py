@@ -756,7 +756,16 @@ def generate_dataparser_outputs(
         points_colmap_rgb = points_colmap_rgb / 255.
         colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
 
-        _mask = points_colmap_error[:, 0] < 0.6
+        observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
+        _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
+        colmap_camera_centers = {
+            image_id: -qvec2rotmat(image.qvec).T @ image.tvec
+            for image_id, image in colmap_images.items()
+        }
+        for point_id in np.flatnonzero(_mask):
+            if any(np.linalg.norm(points_colmap_xyz[point_id] - colmap_camera_centers[int(image_id)]) < 1.0
+                   for image_id, _ in points_colmap_tracks[point_id]):
+                _mask[point_id] = False
         points_colmap_xyz = points_colmap_xyz[_mask]
         points_colmap_rgb = points_colmap_rgb[_mask]
         points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
@@ -794,6 +803,7 @@ def generate_dataparser_outputs(
             
             # each point should be observed by at least one camera in camera lists
             mask = np.array([raw_2d[i, 0] in cameras or raw_2d[i, 3] in cameras for i in range(raw_2d.shape[0])]).astype(np.bool_)
+            mask &= np.linalg.norm(raw_3d[:, :3], axis=1) >= 1.0
             # mask = np.array([c in cameras for c in points_camera_all]).astype(np.bool_)
             
             # get filtered LiDAR pointcloud position and color        
