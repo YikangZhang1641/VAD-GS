@@ -29,6 +29,8 @@ from densification import reconstruct_global, reconstruct_local, reconstruct_act
 ############################
 import time
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import threading
 import psutil
 from pynvml import *
@@ -791,7 +793,9 @@ def training():
             if not verification_only:
                 # 4. 每个检测轮左右拼接检测状态与本视角实际入点的投影，保存一张图。
                 # 圆圈为背景、方框为 actor；重叠 actor 分别绘制。
-                fig, axes = plt.subplots(1, 2, figsize=(28, 8))
+                fig = Figure(figsize=(28, 8))
+                FigureCanvasAgg(fig)
+                axes = fig.subplots(1, 2)
                 ax = axes[0]
                 ax.imshow(image.detach().cpu().permute(1, 2, 0).clamp(0, 1).numpy())
                 debug_states = sample_vacancy_state.cpu().numpy()
@@ -824,9 +828,8 @@ def training():
                     viewpoint_cam, gaussians, completion_points_before, image,
                     axes[1], iteration=iteration)
                 fig.tight_layout()
-                # plt.show()
                 fig.savefig(f'{completion_image_prefix}.jpg', dpi=120)
-                plt.close(fig)
+                fig.clear()
 
 
         voxel_depth_value, voxel_depth_source, mask_visible, uvs = viewpoint_cam.guidance["bkgd_voxel"]
