@@ -1038,6 +1038,31 @@ def generate_dataparser_outputs(
                 f'cam_{cam}/{os.path.basename(image_filename).split("_")[0]}.png': view_id
                 for view_id, (image_filename, cam) in enumerate(zip(image_filenames, cams))
             }
+            # COLMAP 动态点不可信；在其实际观测帧中命中 actor bbox 就直接删除。
+            colmap_frame_visibility = np.zeros((num_frames, len(points_colmap_tracks)), dtype=np.bool_)
+            for point_id, tracks in enumerate(points_colmap_tracks):
+                for image_id, _ in tracks:
+                    view_id = colmap_view_to_scene_view.get(colmap_images[int(image_id)].name)
+                    if view_id is not None:
+                        colmap_frame_visibility[frames_idx[view_id], point_id] = True
+            colmap_count_before_actor_filter = int(points_colmap_mask.sum())
+            for frame_idx, frame_visible in enumerate(colmap_frame_visibility):
+                point_ids = np.flatnonzero(frame_visible & points_colmap_mask)
+                if not len(point_ids):
+                    continue
+                ego_pose = ego_frame_poses[start_frame + frame_idx]
+                points_vehicle = (points_colmap_xyz[point_ids] - ego_pose[:3, 3]) @ ego_pose[:3, :3]
+                for tracklet in object_tracklets_vehicle[frame_idx]:
+                    track_id = int(tracklet[0])
+                    if track_id < 0:
+                        continue
+                    rotation = quaternion_to_matrix_numpy(tracklet[4:8])
+                    points_obj = (points_vehicle - tracklet[1:4]) @ rotation
+                    obj_info = object_info[track_id]
+                    half_box = np.array([obj_info['length'], obj_info['width'], obj_info['height'] * 1.2]) / 2
+                    inside_actor = np.all(np.abs(points_obj) <= half_box, axis=1)
+                    points_colmap_mask[point_ids[inside_actor]] = False
+            print(f'COLMAP actor bbox filter: removed {colmap_count_before_actor_filter - int(points_colmap_mask.sum())} points')
             for p3d_colmap_id in range(len(points_colmap_tracks)):
                 if not points_colmap_mask[p3d_colmap_id]:
                     continue
