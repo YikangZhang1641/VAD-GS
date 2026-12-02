@@ -390,9 +390,6 @@ def training():
                                  if target['awaiting_verification']
                                  and render_cache_iterations.get(current_view, -1) >= target['iteration'] + train_stack_length]
         if (not verification_only or pending_background_uv) and randidx in render_cache:
-            completion_log_dir = os.path.join(cfg.model_path, 'log_images', 'completion', f'stack_{view_stack_iter:04d}')
-            os.makedirs(completion_log_dir, exist_ok=True)
-            completion_image_prefix = os.path.join(completion_log_dir, f'{iteration:06d}_view_{current_view:04d}')
             completion_points_before = {
                 name: getattr(gaussians, name)._xyz.shape[0]
                 for name in ['background'] + gaussians.obj_list}
@@ -828,6 +825,9 @@ def training():
                     viewpoint_cam, gaussians, completion_points_before, image,
                     axes[1], iteration=iteration)
                 fig.tight_layout()
+                completion_log_dir = os.path.join(cfg.model_path, 'log_images', 'completion', f'stack_{view_stack_iter:04d}')
+                os.makedirs(completion_log_dir, exist_ok=True)
+                completion_image_prefix = os.path.join(completion_log_dir, f'{iteration:06d}_view_{current_view:04d}')
                 fig.savefig(f'{completion_image_prefix}.jpg', dpi=120)
                 fig.clear()
 
