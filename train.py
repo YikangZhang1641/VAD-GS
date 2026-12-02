@@ -851,7 +851,7 @@ def training():
             loss_hard.backward()
             # Optimizer step
             if iteration < training_args.iterations:                
-                gaussians.update_optimizer()
+                gaussians.update_optimizer(update_actor_pose=False)
 
         soft_render_pkg = gaussians_renderer.render(viewpoint_cam, gaussians)
         # 缓存下一轮需要的图像，CPU 存储且不保留训练计算图或逐高斯数据。

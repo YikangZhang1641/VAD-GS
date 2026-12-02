@@ -532,7 +532,7 @@ class StreetGaussianModel(nn.Module):
         if self.pose_correction is not None:
             self.pose_correction.update_learning_rate(iteration)
     
-    def update_optimizer(self, exclude_list=[]):
+    def update_optimizer(self, exclude_list=[], update_actor_pose=True):
         for model_name in self.model_name_id.keys():
             if startswith_any(model_name, exclude_list):
                 continue
@@ -540,7 +540,10 @@ class StreetGaussianModel(nn.Module):
             model.update_optimizer()
 
         if self.actor_pose is not None:
-            self.actor_pose.update_optimizer()
+            if update_actor_pose:
+                self.actor_pose.update_optimizer()
+            elif self.actor_pose.opt_track:
+                self.actor_pose.optimizer.zero_grad(set_to_none=True)
         
         if self.sky_cubemap is not None:
             self.sky_cubemap.update_optimizer()
