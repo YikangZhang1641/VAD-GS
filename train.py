@@ -1015,7 +1015,10 @@ def training():
 
                 prune_big_points = iteration > optim_args.opacity_reset_interval
 
-                if iteration > optim_args.densify_from_iter:
+                last_reset_iter = max((r for r in opacity_reset_iters if r < iteration), default=None)
+                reset_recovered = last_reset_iter is None or iteration - last_reset_iter >= 2 * train_stack_length
+
+                if iteration > optim_args.densify_from_iter and reset_recovered:
                     if iteration % optim_args.densification_interval == 0:
                         scalars, tensors = gaussians.densify_and_prune(
                             max_grad=optim_args.densify_grad_threshold,
