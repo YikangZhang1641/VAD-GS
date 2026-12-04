@@ -5,6 +5,7 @@ import torch
 import json
 import open3d as o3d
 import math
+from PIL import Image
 from glob import glob
 from tqdm import tqdm 
 from lib.config import cfg
@@ -47,10 +48,34 @@ image_widths = [1600, 1600, 1600, 1600, 1600, 1600]
 
 image_filename_to_cam = lambda x: int(x.split('.')[0][-1])
 # image_filename_to_frame = lambda x: int(x.split('.')[0][:6])
-image_filename_to_frame = lambda x: int(x.split('.')[0][:3])
+image_filename_to_frame = lambda x: int(x.split('.')[0].split('_')[0])
 
 # load ego pose and camera calibration(extrinsic and intrinsic)
 def load_camera_info_ds(datadir, colmap_basedir):
+    # DriveStudio KITTI: fixed camera-to-Velodyne extrinsics and ego poses.
+    # Existing nuScenes exports below retain per-frame camera-to-world poses.
+    static_ext = os.path.join(datadir, 'extrinsics', '0.txt')
+    if os.path.isfile(static_ext):
+        pose_dir = os.path.join(datadir, 'ego_pose')
+        if not os.path.isdir(pose_dir):
+            pose_dir = os.path.join(datadir, 'lidar_pose')
+        pose_paths = sorted(glob(os.path.join(pose_dir, '*.txt')))
+        ego_frame_poses = np.stack([np.loadtxt(p) for p in pose_paths])
+        world_to_start = np.linalg.inv(ego_frame_poses[0])
+        ego_frame_poses = world_to_start @ ego_frame_poses
+        intrinsics, extrinsics, ego_cam_poses = [], [], []
+        intrinsic_paths = sorted(glob(os.path.join(datadir, 'intrinsics', '*.txt')),
+                                 key=lambda p: int(os.path.basename(p).split('.')[0]))
+        for path in intrinsic_paths:
+            cam = int(os.path.basename(path).split('.')[0])
+            fx, fy, cx, cy = np.loadtxt(path)[:4]
+            intrinsic = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
+            extrinsic = np.loadtxt(os.path.join(datadir, 'extrinsics', f'{cam}.txt'))
+            intrinsics.append(intrinsic)
+            extrinsics.append(extrinsic)
+            ego_cam_poses.append(ego_frame_poses @ extrinsic)
+        return np.asarray(intrinsics), np.asarray(extrinsics), ego_frame_poses, np.asarray(ego_cam_poses)
+
     lidar_pose_dir = os.path.join(datadir, 'lidar_pose')
     extrinsics_dir = os.path.join(datadir, 'extrinsics')
     intrinsics_dir = os.path.join(datadir, 'intrinsics')
@@ -193,9 +218,7 @@ def get_obj_pose_tracking(datadir, model_path, selected_frames, ego_frame_poses,
     start_frame, end_frame = selected_frames[0], selected_frames[1]
 
     image_dir = os.path.join(datadir, 'images')
-    n_cameras = 5
-    n_images = len(os.listdir(image_dir))
-    n_frames = n_images // n_cameras
+    n_frames = len(ego_frame_poses)
     n_obj_in_frame = np.zeros(n_frames)
     
     for track_id_str in instances_info.keys():
@@ -203,6 +226,9 @@ def get_obj_pose_tracking(datadir, model_path, selected_frames, ego_frame_poses,
         track_instance = instances_info[track_id_str]
 
         object_class = track_instance["class_name"]
+        object_class = {'Car': 'vehicle', 'Van': 'vehicle', 'Truck': 'vehicle',
+                        'Tram': 'vehicle', 'Pedestrian': 'pedestrian',
+                        'Person_sitting': 'pedestrian', 'Cyclist': 'cyclist'}.get(object_class, object_class)
         if "vehicle" in object_class:
             object_class = "vehicle"
         elif "pedestrian" in object_class:
@@ -241,7 +267,8 @@ def get_obj_pose_tracking(datadir, model_path, selected_frames, ego_frame_poses,
     visible_objects_pose_vehicle = np.ones([num_frames, max_obj_per_frame, 7]) * -1.0
     visible_objects_pose_world = np.ones([num_frames, max_obj_per_frame, 7]) * -1.0
 
-    lidar_to_world_start = np.loadtxt(os.path.join(datadir, 'lidar_pose', "000.txt"))
+    pose_dir = 'ego_pose' if os.path.isfile(os.path.join(datadir, 'extrinsics', '0.txt')) else 'lidar_pose'
+    lidar_to_world_start = np.loadtxt(os.path.join(datadir, pose_dir, "000.txt"))
     cnt = 0
     for k, v in instances_info.items():
         track_id = int(k)
@@ -549,9 +576,9 @@ def generate_dataparser_outputs(
     ):
     
     image_dir = os.path.join(datadir, 'images')
-    image_filenames_all = sorted(glob(os.path.join(image_dir, '*.jpg')))
+    image_filenames_all = sorted(glob(os.path.join(image_dir, '*.jpg')) + glob(os.path.join(image_dir, '*.png')))
     num_cameras = len(cameras)
-    num_frames_all = len(image_filenames_all) // num_cameras
+    num_frames_all = max(image_filename_to_frame(os.path.basename(p)) for p in image_filenames_all) + 1
     
     if selected_frames is None:
         start_frame = 0
@@ -590,15 +617,20 @@ def generate_dataparser_outputs(
         num_frames, 
         test_every=split_test if split_test > 0 else None,
         train_every=split_train if split_train > 0 else None,
+        split_setting=cfg.data.get('split_setting', ''),
     )
     
+    timestamps = None
+    if cfg.data.get('dataset', 'nuscenes') == 'kitti':
+        with open(os.path.join(datadir, 'timestamps.json')) as f:
+            timestamps = json.load(f)
     # timestamp_path = os.path.join(datadir, 'timestamps.json')
     # with open(timestamp_path, 'r') as f:
     #     timestamps = json.load(f)
         
     for frame in range(start_frame, end_frame+1):
     #     frames_timestamps.append(timestamps['FRAME'][f'{frame:06d}'])
-        frames_timestamps.append(frame)
+        frames_timestamps.append(timestamps['FRAME'][f'{frame:03d}'] if timestamps else frame)
         
     for image_filename in image_filenames_all:
         image_basename = os.path.basename(image_filename)
@@ -624,7 +656,7 @@ def generate_dataparser_outputs(
             
             # camera_name = _label2camera[cam]
             # timestamp = timestamps[camera_name][f'{frame:06d}']
-            timestamp = frame
+            timestamp = timestamps[str(cam)][f'{frame:03d}'] if timestamps else frame
             cams_timestamps.append(timestamp)
         
     exts = np.stack(exts, axis=0)
@@ -656,8 +688,8 @@ def generate_dataparser_outputs(
       
         object_info[track_id]['start_timestamp'] = max(object_start_timestamp, min_timestamp)
         object_info[track_id]['end_timestamp'] = min(object_end_timestamp, max_timestamp)
-        object_info[track_id]['start_timestamp'] = object_info[track_id]["start_frame"]
-        object_info[track_id]['end_timestamp'] = object_info[track_id]["end_frame"]
+        object_info[track_id]['start_timestamp'] = frames_timestamps[object_start_frame - start_frame]
+        object_info[track_id]['end_timestamp'] = frames_timestamps[object_end_frame - start_frame]
 
         
     result = dict()
@@ -678,10 +710,11 @@ def generate_dataparser_outputs(
 
     # get object bounding mask
     obj_bounds = []
-    obj_view_dict = {}
+    obj_view_dict = {track_id: {} for track_id in object_info}
     for i, image_filename in tqdm(enumerate(image_filenames)):
         cam = cams[i]
-        h, w = image_heights[cam], image_widths[cam]
+        with Image.open(image_filename) as image:
+            w, h = image.size
         obj_bound = np.zeros((h, w)).astype(np.uint8)
         obj_tracklets = object_tracklets_vehicle[frames_idx[i]]
         ixt, ext = ixts[i], exts[i]
@@ -724,7 +757,7 @@ def generate_dataparser_outputs(
     
     # run colmap
     colmap_basedir = os.path.join(f'{cfg.model_path}/colmap')
-    if not os.path.exists(os.path.join(colmap_basedir, 'triangulated/sparse/model')):
+    if build_pointcloud and cfg.data.use_colmap and not os.path.exists(os.path.join(colmap_basedir, 'triangulated/sparse/model/points3D.bin')):
         from script.waymo.colmap_drivestudio_full import run_colmap_waymo
         run_colmap_waymo(result)
     
@@ -750,25 +783,30 @@ def generate_dataparser_outputs(
             points_view_dict[f'obj_{track_id:03d}'] = []
 
 
-        print('initialize from sfm pointcloud')
-        points_colmap_path = os.path.join(colmap_basedir, 'triangulated/sparse/model/points3D.bin')
-        points_colmap_xyz, points_colmap_rgb, points_colmap_error, points_colmap_tracks = read_points3D_binary(points_colmap_path)
-        points_colmap_rgb = points_colmap_rgb / 255.
-        colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
+        points_colmap_xyz = np.empty((0, 3))
+        points_colmap_rgb = np.empty((0, 3))
+        points_colmap_tracks = []
+        colmap_images = {}
+        if cfg.data.use_colmap:
+            print('initialize from sfm pointcloud')
+            points_colmap_path = os.path.join(colmap_basedir, 'triangulated/sparse/model/points3D.bin')
+            points_colmap_xyz, points_colmap_rgb, points_colmap_error, points_colmap_tracks = read_points3D_binary(points_colmap_path)
+            points_colmap_rgb = points_colmap_rgb / 255.
+            colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
 
-        observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
-        _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
-        colmap_camera_centers = {
-            image_id: -qvec2rotmat(image.qvec).T @ image.tvec
-            for image_id, image in colmap_images.items()
-        }
-        for point_id in np.flatnonzero(_mask):
-            if any(np.linalg.norm(points_colmap_xyz[point_id] - colmap_camera_centers[int(image_id)]) < 1.0
-                   for image_id, _ in points_colmap_tracks[point_id]):
-                _mask[point_id] = False
-        points_colmap_xyz = points_colmap_xyz[_mask]
-        points_colmap_rgb = points_colmap_rgb[_mask]
-        points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
+            observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
+            _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
+            colmap_camera_centers = {
+                image_id: -qvec2rotmat(image.qvec).T @ image.tvec
+                for image_id, image in colmap_images.items()
+            }
+            for point_id in np.flatnonzero(_mask):
+                if any(np.linalg.norm(points_colmap_xyz[point_id] - colmap_camera_centers[int(image_id)]) < 1.0
+                       for image_id, _ in points_colmap_tracks[point_id]):
+                    _mask[point_id] = False
+            points_colmap_xyz = points_colmap_xyz[_mask]
+            points_colmap_rgb = points_colmap_rgb[_mask]
+            points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
 
         print('initialize from lidar pointcloud')
         pointcloud_path = os.path.join(datadir, 'pointcloud.npz')
@@ -788,9 +826,11 @@ def generate_dataparser_outputs(
             # channel 5: y (axis along image height)
             # Note: pixel 0 corresponds to the left edge of the first pixel in the image.
 
-        normals_world_all = []
         N_VIEWS = (end_frame-start_frame+1)*num_cameras
+        normals_world_all = [None] * N_VIEWS
         for i, frame in tqdm(enumerate(range(start_frame, end_frame+1))):
+            if cfg.data.get('dataset', 'nuscenes') == 'kitti' and i not in train_frames:
+                continue
             idxs = list(range(i * num_cameras, (i+1) * num_cameras))
             cams_frame = [cams[idx] for idx in idxs]
             image_filenames_frame = [image_filenames[idx] for idx in idxs]
@@ -846,7 +886,7 @@ def generate_dataparser_outputs(
                 # normals_world = normals_transformed @ ego_pose[:3, :3].T # (H, W, 3) * (3, 3)
                 normals_world = normals_transformed @ c2w[:3,:3].T # @ np.linalg.inv(ext)[:3, :3] 
                 # points_xyz_cam = points_xyz @ w2c.T
-                normals_world_all.append(normals_world)
+                normals_world_all[idx] = normals_world
 
                 view_pos_world = np.concatenate([points_xyz_world[:,:3], np.ones_like(points_xyz_world[:,:1])], axis=-1)
                 view_pos_cam = view_pos_world @ np.linalg.inv(c2w).T
@@ -1211,9 +1251,10 @@ def generate_dataparser_outputs(
                 else:
                     points_xyz = points_obj_xyz
                     points_rgb = points_obj_rgb
-                    # point_view = points_obj_view # Waymo
-                    point_view = np.zeros_like(points_obj_view) 
-                    point_view[:, np.where(points_obj_view.sum(0)> 0)] = True  # For those extremely sparse, eg. Nuscenes
+                    point_view = points_obj_view
+                    if cfg.data.get('dataset', 'nuscenes') == 'nuscenes':
+                        point_view = np.zeros_like(points_obj_view)
+                        point_view[:, np.where(points_obj_view.sum(0)> 0)] = True  # Sparse nuScenes visibility
                     # point_normal = compute_sh_coefficients(points_obj_normal)
                     point_normal = points_obj_normal
 

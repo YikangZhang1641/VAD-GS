@@ -33,7 +33,15 @@ def get_split_data(split_train, split_test, data):
         test_data = [d for idx, d in enumerate(data) if idx % split_test == 0]
     return train_data, test_data
 
-def get_val_frames(num_frames: int, test_every: int, train_every: int):
+def get_val_frames(num_frames: int, test_every: int, train_every: int, split_setting=''):
+    if split_setting:
+        train_remainders = {'nvs-75': (0, 1, 2), 'nvs-50': (0, 1), 'nvs-25': (0,)}
+        if split_setting not in train_remainders:
+            raise ValueError(f'Unknown frame split: {split_setting}')
+        train_frames = [i for i in range(num_frames) if i % 4 in train_remainders[split_setting]]
+        val_frames = list(range(3, num_frames, 4))
+        return train_frames, val_frames
+
     if train_every is None or train_every < 0:
         val_frames = set(np.arange(test_every, num_frames, test_every))
         train_frames = (set(np.arange(num_frames)) - val_frames) if test_every > 1 else set()

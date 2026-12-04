@@ -214,7 +214,7 @@ class GrapeTrellis:
         mask_visible = np.logical_and(mask_visible, corners_2d[:,0,1] >= 0)
         mask_visible = np.logical_and(mask_visible, corners_2d[:,0,1] < img_H)
         mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.01)
-        if cfg.data.type == 'DriveStudio':  # 当前 nuScenes 配置使用的类型
+        if cfg.data.type == 'DriveStudio' and cfg.data.get('dataset', 'nuscenes') == 'nuscenes':
             mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.2333)
             mask_visible = np.logical_and(mask_visible, actor_view_mask) # 遮挡关系. zyk: nuscenes过于稀疏，先这样尝试，后续按visibility应当删除
 

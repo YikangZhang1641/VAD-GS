@@ -1,0 +1,38 @@
+# Convert KITTI-MOT with script/kitti/convert_mot_to_drivestudio.py first.
+# Generate guidance with script/kitti/generate_guidance.py before training.
+parent_cfg: configs/experiments_waymo/waymo_val_026.yaml
+task: kitti_mot_exp
+exp_name: kitti_mot_0006_nvs75
+source_path: ./data/kitti_mot/processed/0006
+
+data:
+  type: DriveStudio
+  dataset: kitti
+  selected_frames: [5, 260]
+  cameras: [0, 1] # KITTI image_02 / image_03
+  split_setting: nvs-75 # nvs-50 / nvs-25 use the same held-out frames.
+  box_scale: 1.5
+  filter_colmap: false
+  kitti_preprocessing:
+    device: cuda
+    sam:
+      repo: /home/zyk/Projects/_DL/_Segment/segment-anything
+      checkpoint: /home/zyk/Projects/_DL/_Segment/segment-anything/sam_vit_h_4b8939.pth
+      actor_score_threshold: 0.9
+    normal:
+      repo: /home/zyk/Projects/_DL/_NormalEstimation/DSINE
+      checkpoint: /home/zyk/Projects/_DL/_NormalEstimation/DSINE/checkpoints/exp001_cvpr2024/dsine.pt
+    depth:
+      repo: /home/zyk/Projects/_DL/_DepthEstimation/Depth-Anything-V2
+      checkpoint: /home/zyk/Projects/_DL/_DepthEstimation/Depth-Anything-V2/checkpoints/depth_anything_v2_vitl.pth
+      encoder: vitl
+    sky:
+      python: /home/zyk/anaconda3/envs/playground/bin/python
+      repo: /home/zyk/Ext/Projects/support/MoGe
+      checkpoint: /home/zyk/Ext/Projects/support/MoGe/weights/moge-2-vitl-normal.pt
+      # MoGe requirements pin utils3d to 3fab839f; isolated from playground.
+      dependencies: ./output/kitti_preprocess_dependencies
+
+render:
+  fps: 10
+  concat_cameras: [0, 1]

@@ -55,6 +55,19 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
     normal_dir = os.path.join(path, "normal_img")
     load_normal = True
 
+    if cfg.data.get('dataset', 'nuscenes') == 'kitti':
+        first, last = selected_frames
+        missing = []
+        for directory in ('sam_masks', 'sam_bkgd_masks', 'sky_masks', 'depth_v2', 'normal_img'):
+            absent = [f'{frame:03d}_{cam}.png' for frame in range(first, last + 1)
+                      for cam in cfg.data.cameras
+                      if not os.path.isfile(os.path.join(path, directory, f'{frame:03d}_{cam}.png'))]
+            if absent:
+                missing.append(f'{directory}: {len(absent)} missing (e.g. {absent[0]})')
+        if missing:
+            raise FileNotFoundError('KITTI-MOT guidance must be generated before training/evaluation:\n'
+                                    + '\n'.join(missing))
+
 
     output = generate_dataparser_outputs(
         datadir=path, 
@@ -87,6 +100,7 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
         num_frames, 
         test_every=split_test if split_test > 0 else None,
         train_every=split_train if split_train > 0 else None,
+        split_setting=cfg.data.get('split_setting', ''),
     )
 
     scene_metadata = dict()
@@ -126,6 +140,9 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
         fx, fy = ixt[0, 0], ixt[1, 1]
         FovY = focal2fov(fx, height)
         FovX = focal2fov(fy, width)    
+        if cfg.data.get('dataset', 'nuscenes') == 'kitti':
+            FovY = focal2fov(fy, height)
+            FovX = focal2fov(fx, width)
         
         RT = np.linalg.inv(c2w)
         R = RT[:3, :3].T

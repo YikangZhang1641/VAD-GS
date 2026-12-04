@@ -60,11 +60,12 @@ def run_colmap_waymo(result):
     cams = result['cams']
     split_test = cfg.data.get('split_test', -1)
     split_train = cfg.data.get('split_train', -1)
-    num_frames = len(image_filenames)
+    num_frames = result['num_frames']
     train_frames, test_frames = get_val_frames(
         num_frames, 
         test_every=split_test if split_test > 0 else None,
         train_every=split_train if split_train > 0 else None,
+        split_setting=cfg.data.get('split_setting', ''),
     )
 
     # load extrinsic and image filenames        
@@ -78,7 +79,7 @@ def run_colmap_waymo(result):
         new_image_filename = convert_filename(basename)
         c2w_dict[new_image_filename] = c2ws[i]
         mask_image_filenames.append(os.path.join(data_path, 'dynamic_masks', "all", basename.replace("jpg", "png")))
-        if frame_idx in train_frames or frame_idx in test_frames:
+        if frame_idx in train_frames or (cfg.data.get('dataset', 'nuscenes') != 'kitti' and frame_idx in test_frames):
             train_image_filenames.append(image_filename)
         # if frame_idx in test_frames:
         #     test_image_filenames.append(image_filename)
@@ -104,7 +105,10 @@ def run_colmap_waymo(result):
         cam_id = image_filename.split("/")[-1].split("_")[-1].split(".")[0]       
         # new_image_filename = os.path.join(mask_images_dir, "cam_"+cam_id, img_name)
         # new_mask_filename = f'{new_image_filename}.png'
-        new_mask_filename = os.path.join(mask_images_dir, "cam_"+cam_id, img_name)
+        if cfg.data.get('dataset', 'nuscenes') == 'kitti':
+            new_mask_filename = os.path.join(mask_images_dir, convert_filename(img_name) + '.png')
+        else:
+            new_mask_filename = os.path.join(mask_images_dir, "cam_"+cam_id, img_name)
         if not os.path.exists(new_mask_filename):
             shutil.copyfile(image_filename, new_mask_filename)
             mask = cv2.imread(new_mask_filename)
