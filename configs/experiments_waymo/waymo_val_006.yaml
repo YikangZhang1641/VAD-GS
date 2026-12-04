@@ -33,13 +33,15 @@ optim:
   hard_depth_start: 0
   hard_depth_end: 24000
   normal_loss: true
-  use_voxel_depth: true
-  use_lidar_depth: false
+  use_voxel_depth: false
+  use_lidar_depth: true
   skip_view_selection: false
+  completion_view_selection: fisher
+  propagation_progress: [0.05, 0.15, 0.30, 0.45]
 
   propagated_iteration_begin: 1000
   propagated_iteration_end: 10000
-  propagation_interval: 29
+  propagation_interval: 29  # Legacy; current train.py schedules by propagation_progress.
   prune_box_interval: 100
   densification_interval: 100
   densify_from_iter: 500
@@ -63,7 +65,7 @@ optim:
   lambda_dssim: 0.2
   lambda_mask: 0.1
   lambda_reg: 0.1
-  lambda_depth_lidar: 0.
+  lambda_depth_lidar: 0.01
   lambda_l1: 3.
 
   track_position_lr_delay_mult: 0.01

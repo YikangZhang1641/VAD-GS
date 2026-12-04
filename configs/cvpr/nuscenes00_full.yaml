@@ -14,7 +14,7 @@ data:
 
   extent: 10
   use_colmap: true
-  filter_colmap: true
+  filter_colmap: false
   box_scale: 1.5
   shuffle: false
 
@@ -97,10 +97,10 @@ optim:
 
   # voxel DN vision
   normal_loss: True
-  use_voxel_depth: True
+  use_voxel_depth: False
   
   # origin lidar depth supervision
-  use_lidar_depth: False
+  use_lidar_depth: True
 
   # view selection
   skip_view_selection: False

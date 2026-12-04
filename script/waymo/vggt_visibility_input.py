@@ -20,7 +20,7 @@ def select_inputs(source_path, data):
             raise ValueError(f"Invalid Waymo image name: {image_path.name}")
         frame, camera = map(int, match.groups())
         if camera in cameras and frame_range[0] <= frame <= frame_range[1]:
-            images.append(image_path.resolve())
+            images.append(image_path.absolute())
     images = sorted(images)
     if not images:
         raise ValueError(
