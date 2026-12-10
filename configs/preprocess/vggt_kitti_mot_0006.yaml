@@ -11,4 +11,6 @@ data:
     conf_percentile: 20.0
     depth_edge_rtol: 0.03
     relative_voxel_size: 0.01
+    max_chunk_images: 128 # 0 disables chunking.
+    overlap_frames: 16 # Time frames; all cameras of each frame stay together.
     visualize: false

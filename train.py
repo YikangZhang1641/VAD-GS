@@ -1149,7 +1149,7 @@ def training_report(tb_writer, iteration, scalar_stats, tensor_stats, testing_it
     # Report test and samples of training set
     if iteration in testing_iterations:
         torch.cuda.empty_cache()
-        validation_configs = ({'name': 'test/test_view', 'cameras' : scene.getTestCameras()},
+        validation_configs = ({'name': 'test/test_view', 'cameras' : [c for c in scene.getTestCameras() if c.meta.get('is_test', True)]},
                               {'name': 'test/train_view', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
 
         for config in validation_configs:

@@ -1,0 +1,4 @@
+parent_cfg: configs/example/kitti_mot_0006.yaml
+exp_name: kitti_mot_0006_nvs50
+data:
+  split_setting: nvs-50

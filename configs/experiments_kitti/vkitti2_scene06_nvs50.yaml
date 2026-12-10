@@ -1,0 +1,4 @@
+parent_cfg: configs/experiments_kitti/vkitti2_scene06_nvs75.yaml
+exp_name: vkitti2_scene06_nvs50
+data:
+  split_setting: nvs-50

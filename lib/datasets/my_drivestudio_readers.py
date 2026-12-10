@@ -156,6 +156,7 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
         metadata['ego_pose'] = pose
         metadata['extrinsic'] = ext
         metadata['timestamp'] = cams_timestamps[i]
+        metadata['is_test'] = frames_idx[i] in test_frames
 
         if frames_idx[i] in train_frames:
             metadata['is_val'] = False
@@ -228,7 +229,9 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
         
         # sys.stdout.write('\n')
     train_cam_infos = [cam_info for cam_info in cam_infos if not cam_info.metadata['is_val']]
-    test_cam_infos = [cam_info for cam_info in cam_infos if cam_info.metadata['is_val']]
+    # Training retains unused views to keep voxel/prior view IDs contiguous.
+    test_cam_infos = [cam_info for cam_info in cam_infos if cam_info.metadata['is_val']
+                      and (cfg.mode == 'train' or cam_info.metadata['is_test'])]
     
     for cam in cfg.data.get('cameras', [0, 1, 2]):
         camera_timestamps[cam]['train_timestamps'] = sorted(camera_timestamps[cam]['train_timestamps'])

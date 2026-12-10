@@ -1,0 +1,4 @@
+parent_cfg: configs/preprocess/vggt_kitti_mot_0006.yaml
+source_path: ./data/vkitti2/processed/Scene06_clone
+data:
+  selected_frames: [0, 237]
