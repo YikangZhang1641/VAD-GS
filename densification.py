@@ -1,7 +1,81 @@
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
-from lib.models.mvs import depth_propagation, check_geometric_consistency, get_actor_pose_world
+from lib.models.mvs import depth_propagation, get_actor_pose_world
+from lib.models.completion_depth import complete_depth, read_completion_depth, numpy as _numpy
+from lib.datasets.vggt_prediction_io import get_vggt_pixel_source_views
+
+
+def _completion_mask(camera, actor_id=None):
+    dynamic = _numpy(camera.guidance['dynamic_mask'])
+    mask = np.all(dynamic == 255, axis=0) if actor_id is None else np.any(dynamic == actor_id, axis=0)
+    return mask & ~_numpy(camera.guidance['sky_mask']).squeeze().astype(bool)
+
+
+def _completion_guess(camera, depth, normal, layer='background'):
+    suffix = '' if layer == 'background' else '_' + layer
+    known = camera.guidance['complete_depth_kind' + suffix].to(depth.device)
+    known = (known == 1) | (known == 4)
+    depth, normal = depth.clone(), normal.clone()
+    depth[known] = camera.guidance['complete_depth' + suffix].to(depth.device)[known]
+    saved_normal = camera.guidance['complete_normal' + suffix].to(normal)
+    normal_valid = known & torch.isfinite(saved_normal).all(dim=0) & (saved_normal.norm(dim=0) > 1e-6)
+    normal[:, normal_valid] = saved_normal[:, normal_valid]
+    return depth, normal
+
+
+def _background_observations(camera, missing_uv, dataset, trellis, allowed_views):
+    """-1 means unknown availability, not proof of a single-view surface."""
+    if missing_uv is None:
+        return None
+    counts = np.full(len(missing_uv), -1, np.int32)
+    allowed = set(allowed_views) - {camera.id}
+    voxel = camera.guidance.get('bkgd_voxel')
+    visible_ids = np.flatnonzero(voxel[2]) if voxel is not None else np.empty(0, np.int64)
+    prior = dataset.scene_info.metadata.get('vggt_voxel_info')
+    prior_ids = camera.guidance.get('vggt_voxel_id')
+    for i, (u, v) in enumerate(missing_uv):
+        if voxel is not None and voxel[0][v, u] > 0 and voxel[1][v, u] >= 0:
+            index = int(voxel[1][v, u])
+            if index < len(visible_ids):
+                views = np.flatnonzero(trellis.get_visibility()[visible_ids[index]])
+                counts[i] = len(allowed.intersection(map(int, views)))
+                continue
+        if prior is not None and prior_ids is not None and int(prior_ids[v, u]) >= 0:
+            views = get_vggt_pixel_source_views(camera, prior, int(u), int(v))
+            counts[i] = len(allowed.intersection(map(int, views)))
+    return counts
+
+
+def background_completion_depth(viewpoint_cam, viewpoint_full_stack):
+    return read_completion_depth(viewpoint_cam.id, viewpoint_full_stack,
+        lambda ref: viewpoint_full_stack[ref].world_view_transform.T,
+        lambda ref: _completion_mask(viewpoint_full_stack[ref]))
+
+
+def _background_depth(viewpoint_cam, src_idxs, viewpoint_full_stack, dataset, gaussians,
+                      render_cache, request_mask, missing_uv, core_radius, iteration,
+                      *, exact_targets=False):
+    def propagate(ref, sources):
+        package = render_cache[ref]
+        device = viewpoint_cam.K.device
+        depth, normal = _completion_guess(viewpoint_full_stack[ref], package['depth'][0].to(device),
+                                          package['normals'].to(device))
+        return depth_propagation(ref, sources, depth, normal, viewpoint_full_stack, dataset,
+                                 vehicle_name=None, patch_size=20)
+
+    result = complete_depth(viewpoint_cam.id, src_idxs, viewpoint_full_stack,
+        request_mask, propagate,
+        lambda ref: _completion_mask(viewpoint_full_stack[ref]),
+        lambda ref: viewpoint_full_stack[ref].world_view_transform.T,
+        missing_uv=missing_uv, core_radius=core_radius, iteration=iteration, epoch=iteration,
+        exact_targets=exact_targets,
+        observation_counts=_background_observations(viewpoint_cam, missing_uv, dataset,
+                            gaussians.background.grape_trellis, render_cache))
+    depth, normal, valid, stats = result
+    device = viewpoint_cam.K.device
+    return (torch.as_tensor(depth, device=device), torch.as_tensor(normal, device=device),
+            torch.as_tensor(valid, device=device), stats)
 
 
 @torch.no_grad()
@@ -43,7 +117,8 @@ def plot_densification_projection(viewpoint_cam, gaussians, points_before, gt_im
 
 @torch.no_grad()
 def reconstruct_global(viewpoint_cam, viewpoint_full_stack, dataset, gaussians, render_cache,
-                       cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg):
+                       cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg,
+                       *, missing_uv=None):
     """Complete the reference background using the previous training stack's render cache."""
     randidx = viewpoint_cam.id
     FULL_STACK_LENGTH = len(viewpoint_full_stack)
@@ -74,74 +149,12 @@ def reconstruct_global(viewpoint_cam, viewpoint_full_stack, dataset, gaussians, 
         post += cams_per_frame
     if post < FULL_STACK_LENGTH:
         src_idxs.append(post)
-    if not src_idxs:
-        return
-
-    # TODO(depth): 缓存已归一化为 depth/acc；低 acc 区域的传播初值仍需考虑覆盖可信度。
-    rendered_depth = soft_render_pkg['depth'][0] 
-    rendered_normal = soft_render_pkg['normals']
-
-    # get the propagated depth
-    propagated_depth, cost, propagated_normal = depth_propagation(randidx, src_idxs, rendered_depth, rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
-    propagated_normal = (propagated_normal.view(-1, 3).permute(1, 0)).view(3, viewpoint_cam.image_height, viewpoint_cam.image_width)                
-
-    # propagated_depth = torch.tensor(propagated_depth).to(rendered_depth.device)
-    valid_mask = propagated_depth != 300
-
-    # calculate the abs rel depth error of the propagated depth and rendered depth & render color error
-    # NOTE(depth): 传播结果和缓存深度均按 camera-Z 定义，可比较相对深度误差。
-    # abs_rel_error = torch.abs(propagated_depth - rendered_depth) / propagated_depth.clamp_min(1e-6)
-    # depth_error_max_threshold = 1.0
-    # depth_error_min_threshold = 0.8
-    # abs_rel_error_threshold = depth_error_max_threshold - (depth_error_max_threshold - depth_error_min_threshold) * (iteration - optim_args.propagated_iteration_begin) / (optim_args.propagated_iteration_end - optim_args.propagated_iteration_begin)
-    # # color error
-    # render_color = soft_render_pkg['rgb']
-
-    #for waymo, quantile 0.6; for free dataset, quantile 0.4
-    # error_mask = (abs_rel_error > abs_rel_error_threshold)
-
-    # calculate the geometric consistency
-    ref_K = viewpoint_cam.K
-    ref_pose = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
-    geometric_counts = None
-    # for idx, src_idx in enumerate(src_idxs):
-    for idx in range(len(src_idxs)):
-        src_idx = src_idxs[idx]
-        src_viewpoint = viewpoint_full_stack[src_idx]
-        #c2w
-        src_pose = src_viewpoint.world_view_transform.transpose(0, 1).inverse()
-        src_K = src_viewpoint.K
-
-        src_render_pkg = {key: render_cache[src_idx][key].to(rendered_depth.device) for key in ('depth', 'normals')}
-        # NOTE(depth): 源帧与参考帧均读取上一轮归一化后的缓存深度。
-        src_rendered_depth = src_render_pkg['depth'][0]
-        src_rendered_normal = src_render_pkg['normals']
-
-        #get the src_depth first
-        src_idxs_for_src = src_idxs[:idx] + src_idxs[idx + 1:] + [randidx]
-        src_depth, src_cost, src_normal = depth_propagation(src_idx, src_idxs_for_src, src_rendered_depth, src_rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
-        mask, depth_reprojected, x2d_src, y2d_src, relative_depth_diff = check_geometric_consistency(propagated_depth.unsqueeze(0), ref_K.unsqueeze(0), 
-                                                                                                        ref_pose.unsqueeze(0), src_depth.unsqueeze(0), 
-                                                                                                        src_K.unsqueeze(0), src_pose.unsqueeze(0), thre1=2, thre2=0.01)
-        if geometric_counts is None:
-            geometric_counts = mask.to(torch.uint8)
-        else:
-            geometric_counts += mask.to(torch.uint8)
-
-    cost = geometric_counts.squeeze() # 这里cost大约代表各视角下共享视野的部分，越高代表被共同观测且匹配成功的视角越多
-    # cost_mask = cost >= 2
-    cost_mask = cost >= len(src_idxs)*0.5 # 0.75
-
-    update_mask = (cost_mask & ~torch.any(dynamic_mask != 255, axis=0)).unsqueeze(0).repeat(3, 1, 1)
-    mono_normal[update_mask] = propagated_normal[update_mask] #.cpu()
-
-    # propagated_mask = valid_mask & ~error_mask & cost_mask # propagation有值 & 由渲染获得的D误差足够大 & 被多个视角共同观测 
-    propagated_mask = valid_mask & cost_mask # propagation有值 & 由渲染获得的D误差足够大 & 被多个视角共同观测 
-    if sky_mask is not None:
-        propagated_mask = propagated_mask & ~sky_mask[0]
-
-    if dynamic_mask is not None:
-        propagated_mask = propagated_mask & ~torch.any(dynamic_mask != 255, axis=0)
+    request_mask = _completion_mask(viewpoint_cam)
+    propagated_depth, propagated_normal, propagated_mask, depth_stats = _background_depth(
+        viewpoint_cam, src_idxs, viewpoint_full_stack, dataset, gaussians, render_cache,
+        request_mask, missing_uv, 2, iteration)
+    mono_normal[:, propagated_mask] = propagated_normal[:, propagated_mask]
+    gaussians.background.completion_stats = {'complete_depth': depth_stats}
 
     # 这一部分补点要考虑，是否一直在反复补充同一区域特定部分，而另一部分始终未补充且导致检测缺失。
     if propagated_mask.sum() > 100: 
@@ -157,13 +170,18 @@ def reconstruct_global(viewpoint_cam, viewpoint_full_stack, dataset, gaussians, 
         # only for debug. 后续关闭
         acc = soft_render_pkg['acc']
         gaussians.background.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), acc, gt_image, init_opacity=0.1, target_count=target_count) 
+    gaussians.background.completion_stats['complete_depth'] = depth_stats
 
 
 @torch.no_grad()
 def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                       render_cache, mono_normal, soft_render_pkg, *, reconstruction_mask, missing_uv,
-                      iteration, optim_args, gt_image, sky_mask, dynamic_mask, sample_radius=16, core_radius=2):
-    """Complete background squares using cached renders; sample_radius is the half-side length."""
+                      iteration, optim_args, gt_image, sky_mask, dynamic_mask, sample_radius=16, core_radius=2,
+                      depth_only=False, cached_only=False):
+    """Complete background squares; sample_radius is the half-side length.
+
+    depth_only updates the records without insertion; cached_only samples them without MVS.
+    """
     # # Debug: reference first, followed by selected prior source views.
     # fig, axes = plt.subplots(1, len(ref_src_views), figsize=(5 * len(ref_src_views), 4), squeeze=False)
     # for i, view_id in enumerate(ref_src_views):
@@ -179,18 +197,7 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
     targets = model.completion_target_results(missing_uv, core_radius)
     model.completion_stats = {'targets': targets}
     src_idxs = [view_id for view_id in ref_src_views[1:] if view_id in render_cache]
-    if len(src_idxs) < 2:
-        return targets
-    for target in targets:
-        target['status'] = 'no_propagation'
-    # TODO(depth): 缓存已归一化为 depth/acc；低 acc 区域的传播初值仍需考虑覆盖可信度。
-    rendered_depth = soft_render_pkg['depth'][0]
-    rendered_normal = soft_render_pkg['normals']
-    if torch.is_tensor(reconstruction_mask):
-        reconstruction_mask = reconstruction_mask.detach().cpu().numpy()
-    obj_mask = np.asarray(reconstruction_mask, dtype=np.bool_)
-    # obj_mask = np.ones_like(reconstruction_mask, dtype=np.bool_)
-    
+    obj_mask = _numpy(reconstruction_mask).astype(np.bool_)
     square_mask = np.zeros_like(obj_mask)
     height, width = obj_mask.shape
     for u, v in missing_uv:
@@ -198,81 +205,27 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
                     max(0, u - sample_radius):min(width, u + sample_radius)] = True
     obj_mask = obj_mask & square_mask
 
-    # depth_propagation(randidx, src_idxs, rendered_depth.detach().cpu().numpy(), rendered_normal.detach().cpu().numpy().transpose(1,2,0), viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
-    propagated_depth, cost, propagated_normal = depth_propagation(randidx, src_idxs, rendered_depth, rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
-    if propagated_depth is None:
-        return targets
-    propagated_normal = (propagated_normal.view(-1, 3).permute(1, 0)).view(3, viewpoint_cam.image_height, viewpoint_cam.image_width)                
-    
-    propagated_depth = propagated_depth.to(rendered_depth.device)
-    valid_mask = torch.isfinite(propagated_depth) & (propagated_depth > 0) & (propagated_depth != 300)
+    if cached_only:
+        depth, normal, valid = background_completion_depth(viewpoint_cam, viewpoint_full_stack)
+        valid = valid & obj_mask
+        kinds = _numpy(viewpoint_cam.guidance['complete_depth_kind'])
+        depth_stats = dict(reused_depth=True, patchmatch_calls=0, source_views=[], mono_pixels=0,
+                           valid_pixels=int(valid.sum()), mvs_pixels=int((valid & (kinds == 1)).sum()),
+                           lidar_pixels=int((valid & (kinds == 4)).sum()),
+                           ambiguous_pixels=int((obj_mask & (kinds == 3)).sum()))
+        device = viewpoint_cam.K.device
+        propagated_depth = torch.as_tensor(depth, device=device)
+        propagated_normal = torch.as_tensor(normal, device=device)
+        propagated_mask = torch.as_tensor(valid, device=device)
+    else:
+        propagated_depth, propagated_normal, propagated_mask, depth_stats = _background_depth(
+            viewpoint_cam, src_idxs, viewpoint_full_stack, dataset, gaussians, render_cache,
+            obj_mask, missing_uv, core_radius, iteration, exact_targets=True)
+    if depth_only:
+        model.completion_stats = {'complete_depth': depth_stats, 'depth_targets': missing_uv.tolist()}
+        return
+    mono_normal[:, propagated_mask] = propagated_normal[:, propagated_mask]
 
-    # calculate the abs rel depth error of the propagated depth and rendered depth & render color error
-    # abs_rel_error = torch.abs(propagated_depth - rendered_depth) / propagated_depth.clamp_min(1e-6)
-    # depth_error_max_threshold = 1.0
-    # depth_error_min_threshold = 0.8
-    # abs_rel_error_threshold = depth_error_max_threshold - (depth_error_max_threshold - depth_error_min_threshold) * (iteration - optim_args.propagated_iteration_begin) / (optim_args.propagated_iteration_end - optim_args.propagated_iteration_begin)
-    # # color error
-    # render_color = soft_render_pkg['rgb']
-
-    #for waymo, quantile 0.6; for free dataset, quantile 0.4 需要确认是否起作用。
-    # error_mask = (abs_rel_error > abs_rel_error_threshold)
-    
-    # calculate the geometric consistency
-    ref_K = viewpoint_cam.K
-    ref_pose = viewpoint_cam.world_view_transform.transpose(0, 1).inverse()
-    geometric_counts = None
-    valid_source_count = 0
-
-    for idx in range(len(src_idxs)):
-        src_idx = src_idxs[idx]
-        src_viewpoint = viewpoint_full_stack[src_idx]
-        #c2w
-        src_pose = src_viewpoint.world_view_transform.transpose(0, 1).inverse()
-        src_K = src_viewpoint.K
-
-        src_render_pkg = {key: render_cache[src_idx][key].to(rendered_depth.device) for key in ('depth', 'normals')}
-        # NOTE(depth): 源帧与参考帧均读取上一轮归一化后的缓存深度。
-        src_rendered_depth = src_render_pkg['depth'][0]
-        src_rendered_normal = src_render_pkg['normals']
-
-        #get the src_depth first
-        src_idxs_for_src = src_idxs[:idx] + src_idxs[idx + 1:] + [randidx]
-        src_depth, cost, src_normal = depth_propagation(src_idx, src_idxs_for_src, src_rendered_depth, src_rendered_normal, viewpoint_full_stack, dataset, vehicle_name=None, patch_size=20)
-        if src_depth is None:
-            continue
-        valid_source_count += 1
-        mask, depth_reprojected, x2d_src, y2d_src, relative_depth_diff = check_geometric_consistency(propagated_depth.unsqueeze(0), ref_K.unsqueeze(0), 
-                                                                                                        ref_pose.unsqueeze(0), src_depth.unsqueeze(0), 
-                                                                                                        src_K.unsqueeze(0), src_pose.unsqueeze(0), thre1=2, thre2=0.01)
-        if geometric_counts is None:
-            geometric_counts = mask.to(torch.uint8)
-        else:
-            geometric_counts += mask.to(torch.uint8)
-            
-    for target in targets:
-        target['status'] = 'no_consistent_sources'
-    if geometric_counts is None or valid_source_count < 2:
-        return targets
-    cost = geometric_counts.squeeze() # 这里cost大约代表各视角下共享视野的部分，越高代表被共同观测且匹配成功的视角越多
-    # cost_mask = cost >= 2
-    cost_mask = cost >= valid_source_count*0.5 #0.75
-    
-    #set -10 as nan     
-    update_mask = (cost_mask & valid_mask & torch.from_numpy(obj_mask).to(cost_mask.device)).unsqueeze(0).repeat(3, 1, 1)
-    mono_normal[update_mask] = propagated_normal[update_mask] #.cpu()
-    
-    # propagated_mask = valid_mask & ~error_mask & cost_mask # propagation有值 & 由渲染获得的D误差足够大 & 被多个视角共同观测 
-    propagated_mask = valid_mask & cost_mask # propagation有值 & 由渲染获得的D误差足够大 & 被多个视角共同观测 
-    if sky_mask is not None:
-        propagated_mask = propagated_mask & ~sky_mask[0]
-
-    if dynamic_mask is not None:
-        propagated_mask = propagated_mask & torch.all(dynamic_mask == 255, axis=0)
-    
-    obj_mask = torch.from_numpy(obj_mask).to(propagated_mask.device)
-    propagated_mask = propagated_mask & obj_mask
-    
     valid_count = int(propagated_mask.sum())
     for target in targets:
         target['status'] = 'no_valid_candidates'
@@ -293,6 +246,7 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
         gaussians.background.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), acc, gt_image, init_opacity=0.3, target_count=target_count,
                                                           missing_uv=missing_uv, core_radius=core_radius)
         targets = model.completion_stats['targets']
+    model.completion_stats['complete_depth'] = depth_stats
     return targets
 
 
@@ -300,7 +254,8 @@ def reconstruct_local(ref_src_views, viewpoint_cam, viewpoint_full_stack, datase
 @torch.no_grad()
 def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                       gaussians_renderer, iteration, optim_args, gt_image, sky_mask, dynamic_mask,
-                      mono_normal, obj_render_pkg, *, missing_uv, sample_radius=16, core_radius=2):
+                      mono_normal, obj_render_pkg, *, missing_uv, sample_radius=16, core_radius=2,
+                      allowed_view_ids=None):
     """Complete an actor using caller-selected views and its reference render.
 
     ref_src_views contains the reference ID first, followed by source IDs.
@@ -340,85 +295,40 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
     vehicle_name = int(dynamic_id)
     # Use the supplied source IDs directly; do not sample or rank views here.
     src_idxs = [src_idx for src_idx in ref_src_views[1:] if src_idx in obj_views and src_idx != randidx]
-    if len(src_idxs) < 2:
-        return targets
-    for target in targets:
-        target['status'] = 'no_propagation'
-    propagated_depth, cost, propagated_normal = depth_propagation(randidx, src_idxs, rendered_depth, rendered_normal, viewpoint_full_stack, dataset, vehicle_name=vehicle_name, patch_size=20, actor_pose=gaussians.actor_pose)
-    if propagated_depth is None:
-        print("no props")
-        return targets
+    def actor_pose(ref):
+        camera = viewpoint_full_stack[ref]
+        o2w = get_actor_pose_world(gaussians.actor_pose, track_id, camera)
+        return camera.world_view_transform.T @ o2w
 
-    # depth_propagation already returns reference-camera normals.
-    propagated_normal = (propagated_normal.view(-1, 3).permute(1, 0)).view(3, viewpoint_cam.image_height, viewpoint_cam.image_width)                
-
-    # propagated_depth = propagated_depth.to(rendered_depth.device)
-    valid_mask = torch.isfinite(propagated_depth) & (propagated_depth > 0) & (propagated_depth != 300)
-
-    # Camera-to-object poses compensate motion in both reprojection directions.
-    ref_K = viewpoint_cam.K
-    ref_pose = (viewpoint_cam.world_view_transform.transpose(0, 1) @ ref_o2w).inverse()
-    geometric_counts = None
-    valid_source_count = 0
-    # for idx, src_idx in enumerate(src_idxs):
-    for idx in range(len(src_idxs)):
-        src_idx = src_idxs[idx]
-        if src_idx not in obj_views:
-            continue
-        src_viewpoint = viewpoint_full_stack[src_idx]
-        src_K = src_viewpoint.K
-        src_o2w = get_actor_pose_world(gaussians.actor_pose, track_id, src_viewpoint)
-        src_pose = (src_viewpoint.world_view_transform.transpose(0, 1) @ src_o2w).inverse()
-
-        gaussians.set_visibility([obj_name])
-        gaussians.parse_camera(src_viewpoint)
-        src_render_pkg = gaussians_renderer.render_kernel(src_viewpoint, gaussians)
-        src_acc = src_render_pkg['acc'][0]
-        src_rendered_depth = torch.where(src_acc >= 0.5,
-                                         src_render_pkg['depth'][0] / src_acc.clamp_min(1e-6), 0.)
-        src_rendered_normal = src_render_pkg['normals']
-
-        #get the src_depth first
-        # depth_propagation(src_viewpoint, torch.zeros_like(src_projected_depth).cuda(), viewpoint_stack, src_idxs, opt.dataset, opt.patch_size)
-        src_idxs_for_src = src_idxs[:idx] + src_idxs[idx + 1:] + [randidx]
-        # depth_propagation(src_idx, src_idxs_for_src, src_rendered_depth.detach().cpu().numpy(), src_rendered_normal.detach().cpu().numpy().transpose(1,2,0), viewpoint_full_stack, dataset, vehicle_name=vehicle_name, patch_size=20)
-        src_depth, cost, src_normal = depth_propagation(src_idx, src_idxs_for_src, src_rendered_depth, src_rendered_normal, viewpoint_full_stack, dataset, vehicle_name=vehicle_name, patch_size=20, actor_pose=gaussians.actor_pose)
-        if src_depth is None:
-            print("no props")
-            continue 
-        valid_source_count += 1
-
-        # src_depth, cost, src_normal = read_propagted_depth('./cache/propagated_depth')
-        # src_depth = torch.tensor(src_depth).cuda()
-        mask, depth_reprojected, x2d_src, y2d_src, relative_depth_diff = check_geometric_consistency(propagated_depth.unsqueeze(0), ref_K.unsqueeze(0), 
-                                                                                                        ref_pose.unsqueeze(0), src_depth.unsqueeze(0), 
-                                                                                                        src_K.unsqueeze(0), src_pose.unsqueeze(0), thre1=2, thre2=0.01)
-        if geometric_counts is None:
-            geometric_counts = mask.to(torch.uint8)
+    def propagate(ref, sources):
+        if ref == randidx:
+            depth, normal = rendered_depth, rendered_normal
         else:
-            geometric_counts += mask.to(torch.uint8)
+            camera = viewpoint_full_stack[ref]
+            gaussians.set_visibility([obj_name])
+            gaussians.parse_camera(camera)
+            package = gaussians_renderer.render_kernel(camera, gaussians)
+            acc = package['acc'][0]
+            depth = torch.where(acc >= .5, package['depth'][0] / acc.clamp_min(1e-6), 0.)
+            normal = package['normals']
+        depth, normal = _completion_guess(viewpoint_full_stack[ref], depth, normal, obj_name)
+        return depth_propagation(ref, sources, depth, normal, viewpoint_full_stack, dataset,
+                                 vehicle_name=vehicle_name, patch_size=20, actor_pose=gaussians.actor_pose)
 
-    for target in targets:
-        target['status'] = 'no_consistent_sources'
-    if geometric_counts is None or valid_source_count < 2:
-        return targets
-    cost = geometric_counts.squeeze() # 这里cost大约代表各视角下共享视野的部分，越高代表被共同观测且匹配成功的视角越多
-    # cost_mask = cost >= 2
-    cost_mask = cost >= valid_source_count*0.5
-
-    # Update the supplied normal map; the caller writes it back to camera guidance.
-    update_mask = (cost_mask & valid_mask & obj_mask).unsqueeze(0).repeat(3, 1, 1)
-    mono_normal[update_mask] = propagated_normal[update_mask]
-
-    propagated_mask = valid_mask & cost_mask
-    if sky_mask is not None:
-        propagated_mask = propagated_mask & ~sky_mask[0]
-
-    # if obj_bound is not None:
-    #     propagated_mask = propagated_mask & ~obj_bound[0]
-
-    if obj_mask is not None:
-        propagated_mask = propagated_mask & obj_mask
+    train_views = None if allowed_view_ids is None else set(map(int, allowed_view_ids))
+    # No per-pixel actor voxel geometry is used. Only an actor seen in <=2
+    # training views proves that its surface cannot have two supporting sources.
+    available = len(train_views.intersection(obj_views)) - 1 if train_views is not None else -1
+    observations = np.full(len(missing_uv), available if 0 <= available < 2 else -1, np.int32)
+    depth, normal, valid, depth_stats = complete_depth(randidx, src_idxs, viewpoint_full_stack,
+        obj_mask, propagate,
+        lambda ref: _completion_mask(viewpoint_full_stack[ref], dynamic_id), actor_pose,
+        layer=obj_name, missing_uv=missing_uv, core_radius=core_radius,
+        iteration=iteration, epoch=iteration, observation_counts=observations)
+    propagated_depth = torch.as_tensor(depth, device=rendered_depth.device)
+    propagated_normal = torch.as_tensor(normal, device=rendered_depth.device)
+    propagated_mask = torch.as_tensor(valid, device=rendered_depth.device)
+    mono_normal[:, propagated_mask] = propagated_normal[:, propagated_mask]
 
     valid_count = int(propagated_mask.sum())
     for target in targets:
@@ -443,4 +353,5 @@ def reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_s
         obj_model.densify_from_depth_propagation(K, cam2target, propagated_depth, propagated_normal, propagated_mask.to(torch.bool), render_acc, gt_image, obj_rots, obj_trans, init_opacity=0.3, target_count=target_count,
                                                missing_uv=missing_uv, core_radius=core_radius)
         targets = obj_model.completion_stats['targets']
+    obj_model.completion_stats['complete_depth'] = depth_stats
     return targets

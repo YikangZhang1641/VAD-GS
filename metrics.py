@@ -22,7 +22,7 @@ from lib.config import cfg
 from lib.utils.loss_utils import ssim, psnr
 from lib.utils.lpipsPyTorch import lpips
 from lib.datasets.dataset import Dataset
-from lib.utils.geometry_metrics import load_lidar_depth, lidar_geometry_metrics
+from lib.utils.geometry_metrics import load_lidar_depth, lidar_geometry_metrics, DEPTH_EVALUATION_PROTOCOL
 
 
 def evaluate(split='test'):
@@ -142,20 +142,25 @@ def evaluate(split='test'):
                     continue
                 finite = [value for value in values.values() if value is not None]
                 mean = float(np.mean(finite)) if finite else None
+                if key.startswith('D-RMSE') and len(finite) != len(values):
+                    mean = None
                 full_dict[scene_dir][method][key] = mean
                 print(f'  {key}: {mean}')
             geometry_protocol[method] = {
                 'gt': 'all finite positive native-resolution lidar_depth pixels of each evaluated view',
                 'lidar_point_partition': 'none', 'includes_actors': True,
                 'prediction': 'normal-render sum(w*z)/acc; nearest sampling onto native GT rays',
-                'frame': 'reference camera; no temporal cloud fusion or alignment',
+                'frame': 'reference camera; no temporal cloud fusion or 3D alignment; depth-only alignment is a separate diagnostic',
                 'min_acc': cfg.eval.geometry_min_acc,
                 'f1_thresholds_m': list(cfg.eval.geometry_thresholds), 'f1_scale': '[0, 1]',
                 'cd': 'mean(pred->GT L2) + mean(GT->pred L2), meters, unsquared',
+                'depth_errors': DEPTH_EVALUATION_PROTOCOL,
                 'aggregation': 'per-view mean; undefined CD excluded, empty-prediction F1=0',
                 'evaluated_views': len(geometry_by_view),
                 'views_with_gt': sum(m['LiDAR GT points'] > 0 for m in geometry_by_view.values()),
                 'views_with_cd': sum(m['CD(m)'] is not None for m in geometry_by_view.values()),
+                'views_with_depth_rmse': sum(m['D-RMSE(m)'] is not None for m in geometry_by_view.values()),
+                'views_with_aligned_depth_rmse': sum(m['D-RMSE aligned(m)'] is not None for m in geometry_by_view.values()),
                 'gt_points': sum(m['LiDAR GT points'] for m in geometry_by_view.values()),
                 'predicted_points': sum(m['LiDAR predicted points'] for m in geometry_by_view.values()),
             }

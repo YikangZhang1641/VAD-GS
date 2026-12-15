@@ -15,7 +15,7 @@ from lib.models.scene import Scene
 from lib.models.street_gaussian_model import StreetGaussianModel
 from lib.models.street_gaussian_renderer import StreetGaussianRenderer
 from lib.utils.general_utils import safe_state
-from lib.utils.geometry_metrics import load_lidar_depth, lidar_geometry_metrics
+from lib.utils.geometry_metrics import load_lidar_depth, lidar_geometry_metrics, DEPTH_EVALUATION_PROTOCOL
 
 
 def evaluate_geometry():
@@ -51,17 +51,22 @@ def evaluate_geometry():
                     continue
                 values = [row[key] for row in per_view.values() if row[key] is not None]
                 summary[key] = float(np.mean(values)) if values else None
+                if key.startswith('D-RMSE') and len(values) != len(per_view):
+                    summary[key] = None
         protocol = {
             'gt': 'all finite positive native-resolution lidar_depth pixels of each evaluated view',
             'lidar_point_partition': 'none', 'includes_actors': True,
             'prediction': 'normal-render sum(w*z)/acc; nearest sampling onto native GT rays',
-            'frame': 'reference camera; no temporal cloud fusion or alignment',
+            'frame': 'reference camera; no temporal cloud fusion or 3D alignment; depth-only alignment is a separate diagnostic',
             'min_acc': min_acc, 'f1_thresholds_m': list(thresholds), 'f1_scale': '[0, 1]',
             'cd': 'mean(pred->GT L2) + mean(GT->pred L2), meters, unsquared',
+            'depth_errors': DEPTH_EVALUATION_PROTOCOL,
             'aggregation': 'per-view mean; undefined CD excluded, empty-prediction F1=0',
             'evaluated_views': len(per_view),
             'views_with_gt': sum(row['LiDAR GT points'] > 0 for row in per_view.values()),
             'views_with_cd': sum(row['CD(m)'] is not None for row in per_view.values()),
+            'views_with_depth_rmse': sum(row['D-RMSE(m)'] is not None for row in per_view.values()),
+            'views_with_aligned_depth_rmse': sum(row['D-RMSE aligned(m)'] is not None for row in per_view.values()),
             'gt_points': sum(row['LiDAR GT points'] for row in per_view.values()),
             'predicted_points': sum(row['LiDAR predicted points'] for row in per_view.values()),
         }

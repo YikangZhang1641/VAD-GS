@@ -25,7 +25,7 @@ from lib.models.street_gaussian_model import quaternion_raw_multiply, matrix_to_
 from lib.models.mvs import densify_bkgd_by_viewpoint, vggt_region_has_missing_depth, get_actor_pose_world
 from lib.datasets.vggt_prediction_io import get_vggt_pixel_source_views
 from lib.models.fisher_view_selection import sample_viewset_from_fisher
-from densification import reconstruct_global, reconstruct_local, reconstruct_actor, plot_densification_projection
+from densification import reconstruct_global, reconstruct_local, reconstruct_actor, plot_densification_projection, background_completion_depth
 ############################
 import time
 import matplotlib.pyplot as plt
@@ -588,8 +588,17 @@ def training():
                     # 没有 voxel、没有有效 prior 比较，且覆盖不足。
                     bg_unsupported_low_acc_ratio = (sample_background & ~sample_voxel_comparable & (sample_prior_valid_votes == 0) & (sample_acc < 0.8)).sum().float() / bg_count
 
-                    # 2.2.1 整体过差时直接进行背景 global 补全。
-                    if not verification_only and (_similarity < 0.6 or bg_missing_ratio > 0.3 or bg_unsupported_low_acc_ratio > 0.1):
+                    # 第一轮将原本满足 local 的缺失请求交给 global，健康视角仍跳过。
+                    first_round_local_request = False
+                    if not verification_only and view_stack_iter == propagation_stack_iters[0] and not optim_args.skip_view_selection:
+                        missing_background = sample_background_np & (sample_vacancy_state.cpu().numpy() == 1)
+                        _, missing_counts = np.unique(
+                            segment_img[sample_y[missing_background], sample_x[missing_background]],
+                            axis=0, return_counts=True)
+                        first_round_local_request = bool(np.any(missing_counts >= 20))
+
+                    # 2.2.1 整体过差，或第一轮存在局部缺失时，进行背景 global 补全。
+                    if not verification_only and (_similarity < 0.6 or bg_missing_ratio > 0.3 or bg_unsupported_low_acc_ratio > 0.1 or first_round_local_request):
                         global_triggers = []
                         if _similarity < 0.6:
                             global_triggers.append('low_ssim')
@@ -597,17 +606,26 @@ def training():
                             global_triggers.append('many_missing')
                         if bg_unsupported_low_acc_ratio > 0.1:
                             global_triggers.append('unsupported_low_acc')
+                        if first_round_local_request:
+                            global_triggers.append('first_round_local_missing')
                         points_before = gaussians.background.get_xyz.shape[0]
                         reconstruct_global(
-                            viewpoint_cam, viewpoint_full_stack, dataset, gaussians, render_cache, cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg
+                            viewpoint_cam, viewpoint_full_stack, dataset, gaussians, render_cache, cams_per_frame, iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, soft_render_pkg,
+                            missing_uv=np.column_stack((sample_x[sample_background_np & (sample_vacancy_state.cpu().numpy() == 1)],
+                                                        sample_y[sample_background_np & (sample_vacancy_state.cpu().numpy() == 1)]))
                         )
                         record_completion(iteration, 'global', current_view, 'background',
                                           gaussians.background, points_before, triggers=global_triggers)
-                    # 2.2.2 按静态 segment 汇集缺失点、选择视角并调用 reconstruct_local。
-                    elif not verification_only and not optim_args.skip_view_selection:
+                    # 2.2.2 仅无可信深度的缺失点触发 local 重建，最后统一按记录补点。
+                    elif not verification_only and view_stack_iter != propagation_stack_iters[0] and not optim_args.skip_view_selection:
                         sampled_states = sample_vacancy_state.cpu().numpy()
                         sampled_has_voxel = sample_voxel_comparable.cpu().numpy()
                         sampled_low_acc = sample_low_acc.cpu().numpy()
+                        _, _, complete_valid = background_completion_depth(viewpoint_cam, viewpoint_full_stack)
+                        complete_kinds = viewpoint_cam.guidance['complete_depth_kind'].numpy()
+                        sampled_has_complete = (complete_valid[sample_y, sample_x]
+                                                & np.isin(complete_kinds[sample_y, sample_x], [1, 4]))
+                        local_target_sources = {}
                         sampled_colors, sampled_segment_ids = np.unique(
                             segment_img[sample_y, sample_x], axis=0, return_inverse=True)
                         _, local_voxel_sources, local_visible_voxels, _ = viewpoint_cam.guidance['bkgd_voxel']
@@ -615,7 +633,7 @@ def training():
                         local_trellis = gaussians.background.grape_trellis
                         for segment_id, color in enumerate(sampled_colors):
                             segment_samples = (sampled_segment_ids == segment_id) & sample_background_np
-                            segment_missing = segment_samples & (sampled_states == 1)
+                            segment_missing = segment_samples & (sampled_states == 1) & ~sampled_has_complete
                             segment_known = segment_samples & (sampled_states >= 0)
                             if segment_missing.sum() < 2: # or segment_missing.sum() <= segment_known.sum() * 0.5:
                                 continue
@@ -683,16 +701,52 @@ def training():
                                 local_render_pkg = soft_render_pkg
                                 # 1125 暂时考虑只使用square mask和bkgd mask(只剔除sky与dynamic)，object mask只是用于统合视角集合的来源。
                                 points_before = gaussians.background.get_xyz.shape[0]
-                                target_results = reconstruct_local(
+                                reconstruct_local(
                                     ref_src_views, viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
                                     render_cache, mono_normal, local_render_pkg, reconstruction_mask=background_mask_np, #segment_mask,
                                     missing_uv=missing_uv,
                                     iteration=iteration, optim_args=optim_args, gt_image=gt_image,
-                                    sky_mask=sky_mask, dynamic_mask=dynamic_mask, sample_radius=sample_radius)
-                                remember_completion_targets(completion_pending, current_view, 'background',
-                                                            target_results, ref_src_views[1:], iteration)
-                                record_completion(iteration, 'local', current_view, 'background',
+                                    sky_mask=sky_mask, dynamic_mask=dynamic_mask, sample_radius=sample_radius,
+                                    depth_only=True)
+                                for uv in missing_uv:
+                                    local_target_sources[tuple(uv)] = list(ref_src_views[1:])
+                                record_completion(iteration, 'local_depth', current_view, 'background',
                                                   gaussians.background, points_before, ref_src_views[1:], triggers=local_triggers)
+                                # 本次匹配也可能填好了后续 segment 的深度，后续不再为这些点选视角。
+                                _, _, complete_valid = background_completion_depth(viewpoint_cam, viewpoint_full_stack)
+                                sampled_has_complete = (complete_valid[sample_y, sample_x]
+                                                        & np.isin(complete_kinds[sample_y, sample_x], [1, 4]))
+
+                        # 有可信深度的点不受 segment 至少两个缺失点的门槛限制。
+                        cached_missing = sample_background_np & (sampled_states == 1) & sampled_has_complete
+                        cached_uv = np.asarray([
+                            (int(u), int(v)) for u, v in zip(sample_x[cached_missing], sample_y[cached_missing])
+                            if (int(u), int(v)) not in local_target_sources], dtype=np.int64).reshape(-1, 2)
+                        cached_uv = completion_attempt_uv(
+                            completion_pending, current_view, 'background', cached_uv, [], view_stack_iter)
+                        for uv in cached_uv:
+                            local_target_sources[tuple(uv)] = []
+
+                        if local_target_sources:
+                            missing_uv = np.asarray(list(local_target_sources), dtype=np.int64)
+                            points_before = gaussians.background.get_xyz.shape[0]
+                            target_results = reconstruct_local(
+                                [current_view], viewpoint_cam, viewpoint_full_stack, dataset, gaussians,
+                                render_cache, mono_normal, soft_render_pkg, reconstruction_mask=background_mask_np,
+                                missing_uv=missing_uv, iteration=iteration, optim_args=optim_args, gt_image=gt_image,
+                                sky_mask=sky_mask, dynamic_mask=dynamic_mask, sample_radius=sample_radius,
+                                cached_only=True)
+                            gaussians.background.completion_stats['cached_targets'] = len(cached_uv)
+                            gaussians.background.completion_stats['reconstruction_targets'] = len(missing_uv) - len(cached_uv)
+                            for target in target_results:
+                                remember_completion_targets(completion_pending, current_view, 'background',
+                                    [target], local_target_sources[tuple(target['uv'])], iteration)
+                            source_views = sorted({int(v) for views in local_target_sources.values() for v in views})
+                            sampling_triggers = ['updated_depth'] if len(missing_uv) > len(cached_uv) else []
+                            if len(cached_uv):
+                                sampling_triggers.append('cached_depth')
+                            record_completion(iteration, 'local', current_view, 'background',
+                                gaussians.background, points_before, source_views, triggers=sampling_triggers)
 
             # 3. Actor 分支：独立 acc 检测 → 共视帧选择 → reconstruct_actor。
             # 与背景 global/local 分支平级；只渲染当前 actor 自身的 Gaussian。
@@ -777,7 +831,8 @@ def training():
                             points_before = obj_model.get_xyz.shape[0]
                             target_results = reconstruct_actor(ref_src_views, dynamic_id, viewpoint_cam, viewpoint_full_stack, dataset, gaussians, gaussians_renderer, 
                                 iteration, optim_args, gt_image, sky_mask, dynamic_mask, mono_normal, obj_render_pkg, sample_radius=actor_sample_radius,
-                                missing_uv=missing_uv
+                                missing_uv=missing_uv,
+                                allowed_view_ids=train_view_ids
                             )
                             remember_completion_targets(completion_pending, current_view, obj_name,
                                                         target_results, ref_src_views[1:], iteration)
@@ -908,6 +963,50 @@ def training():
                     lidar_depth_loss = depth_error.mean()
                     scalar_dict['lidar_depth_loss'] = lidar_depth_loss
                     loss += optim_args.lambda_depth_lidar * lidar_depth_loss
+
+                if iteration == 1 or iteration % 100 == 0:
+                    with torch.no_grad():
+                        lidar_hits = torch.isfinite(lidar_depth) & (lidar_depth > 0.)
+                        lidar_roi = lidar_hits & loss_mask
+                        sampled_acc = depth_acc[lidar_roi]
+                        finite_acc = sampled_acc[torch.isfinite(sampled_acc)]
+                        acc_groups = [sampled_acc <= 0.5,
+                                      (sampled_acc > 0.5) & (sampled_acc <= 0.8),
+                                      (sampled_acc > 0.8) & (sampled_acc <= 0.95),
+                                      sampled_acc > 0.95]
+                        acc_groups = [group & torch.isfinite(sampled_acc) for group in acc_groups]
+                        sampled_depth = depth_render[lidar_roi]
+                        sampled_lidar = lidar_depth[lidar_roi]
+                        valid_render = (torch.isfinite(sampled_depth)
+                                        & (sampled_depth > 0.)
+                                        & torch.isfinite(sampled_acc) & (sampled_acc > 1e-6))
+                        group_mae = []
+                        group_counts = []
+                        for group in acc_groups:
+                            selected = group & valid_render
+                            error = (sampled_depth[selected] / sampled_acc[selected]
+                                     - sampled_lidar[selected]).abs()
+                            group_mae.append(error.mean().item() if error.numel() else None)
+                            group_counts.append(error.numel())
+                        n_valid = int(depth_mask.sum().item())
+                        n_used = int(0.95 * n_valid) if n_valid >= 2 else 0
+                        depth_stats = dict(
+                            iteration=iteration, view_id=int(viewpoint_cam.id),
+                            image_name=viewpoint_cam.image_name, resolution=list(lidar_depth.shape[-2:]),
+                            lidar_points=int(lidar_hits.sum().item()),
+                            lidar_points_in_loss_mask=int(lidar_roi.sum().item()),
+                            valid_render_points=int(valid_render.sum().item()),
+                            supervised_before_trim=n_valid, supervised_after_trim=n_used,
+                            acc_bins=['<=0.5', '(0.5,0.8]', '(0.8,0.95]', '>0.95'],
+                            acc_counts=[int(group.sum().item()) for group in acc_groups],
+                            acc_nonfinite=int((~torch.isfinite(sampled_acc)).sum().item()),
+                            acc_mean=finite_acc.mean().item() if finite_acc.numel() else None,
+                            depth_mae_by_acc=group_mae,
+                            depth_mae_counts=group_counts,
+                            loss_mae=depth_error.mean().item() if n_used else None,
+                            hard_depth_active=bool(optim_args.hard_depth_start < iteration < optim_args.hard_depth_end))
+                        with open(os.path.join(cfg.model_path, 'lidar_depth_stats.jsonl'), 'a') as handle:
+                            handle.write(json.dumps(depth_stats, allow_nan=False) + '\n')
 
             if optim_args.use_voxel_depth: # 仅background
                 depth_mask = (
