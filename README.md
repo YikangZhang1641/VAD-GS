@@ -1,157 +1,44 @@
-# [CVPR 2026] VAD-GS: Visibility-Aware Densification for 3D Gaussian Splatting in Dynamic Urban Scenes
-[Project page](https://mias.group/VAD-GS/) |  [Paper](https://arxiv.org/abs/2510.09364) | [Youtube](https://www.youtube.com/watch?v=vq7EhjpogY0) | [Bilibili](https://www.bilibili.com/video/BV131P5zXESN)
+# VAD-GS 插件
 
-<div class="alert alert-info">
-<p align="center">
-  <img src="./assets/flowchart.png" alt="flowchart" width="800" />
-</p>
-</div>
+插件在宿主前向计算前写入高斯，采样、损失、优化、增密和剪枝由宿主负责。
 
-### Installation
-<details> <summary>Clone this repository and checkout dev branch</summary>
+在 Linux 下安装 VAD-GS 和所选宿主的依赖及 CUDA 扩展（含 simple-knn、MyPropagation）。Waymo 数据需有 `sky_mask/`、`sam_masks/`、`sam_bkgd_masks/`、`depth_v2/`、`normal_img/` 下的同名 PNG。
 
-```
-git clone https://github.com/YikangZhang1641/VAD-GS.git
-git checkout -b dev origin/dev
-```
-</details>
+## StreetGaussians
 
-
-<details>
-<summary>Build tools</summary>
-
-1. Install [COLMAP](https://colmap.github.io/install.html) (tested version 3.10-dev)
-2. Build SIBR_viewer following the tutorial of [3DGS](https://github.com/graphdeco-inria/gaussian-splatting)
-
-</details>
-
-
-
-
-<details> <summary>Set up the environment</summary>
-
-```
-# Set conda environment
-conda create -n vadgs python=3.8
-conda activate vadgs
-
-# Install torch (corresponding to your CUDA version)
-pip install torch==1.12.0+cu113 torchvision==0.13.0+cu113 torchaudio==0.12.0 --extra-index-url https://download.pytorch.org/whl/cu113
-
-# Install requirements
-pip install -r requirements.txt
-
-# Install submodules
-pip install ./submodules/diff-gaussian-rasterization
-pip install ./submodules/simple-knn
-pip install ./submodules/simple-waymo-open-dataset-reader
-pip install ./submodules/MyPropagation
-```
-</details>
-
-
-
-
-
-### Datasets 
-
-```
-data/
-   ├── nuscenes/
-   │     ├── raw/
-   │     ├── processed_10Hz/
-   │     │     ├── mini/
-   │     │     │     ├── 000/
-   │     │     │     │     ├── images/
-   │     |     │     │     ├── ego_pose/
-   │     |     │     │     ├── lidar_depth/
-   │     |     │     │     └── ...
-   │     │     │     ├── 001/
-   │     │     │     ├── ...
-   └── waymo/
-         |...
-   ```
-
-
-### Example 
-- Our data processing follows [StreetGaussians](https://github.com/zju3dv/street_gaussians)(Waymo) and [DriveStudio](https://github.com/ziyc/drivestudio)(nuScenes). Other initial guesses are predicted via [DA v2](https://github.com/DepthAnything/Depth-Anything-V2), [DSINE](https://github.com/baegwangbin/DSINE) and [SAM](https://github.com/facebookresearch/segment-anything). 
-More details can be found in notebooks.
-- We also provide examples [here](https://drive.google.com/drive/folders/1zIrNXwiNq1szcktI8So8GDUGVhhJRn07?usp=drive_link). Download and extract it to the folder path above.
-
-For training:
-```
-python train.py --config configs/example/nuscenes_train_000.yaml
-```
-
-Optional offline VGGT-Omega pixel visibility (VADT `98540b1`): place a compact
-`predictions.npz` in the scene's `source_path`, or set `data.vggt_predictions` to
-an absolute path or a path relative to `source_path`. An empty value disables
-loading; a missing file leaves the lookup unavailable. Waymo and DriveStudio
-readers load the pixel-to-voxel map into camera guidance and the voxel-to-view
-table into `dataset.scene_info.metadata["vggt_voxel_info"]`, independently of
-initial point-cloud generation. Existing point-cloud caches need no rebuild.
-The lookup requires neither LiDAR/COLMAP points nor online VGGT inference:
-
-```python
-from lib.datasets.vggt_prediction_io import get_vggt_pixel_source_views
-
-camera = viewpoint_full_stack[view_id]
-view_ids = get_vggt_pixel_source_views(
-    camera, dataset.scene_info.metadata["vggt_voxel_info"], u=100, v=200,
-)
-```
-
-Pixels use the current camera image resolution; crop, resize and padding are
-handled when loading camera guidance. Invalid pixels return an empty array.
-Returned IDs index the selected scene views (frame + camera, including any test
-views); filter to training views if needed. They represent views contributing to
-the same VGGT pseudo-voxel, with accuracy limited by voxel size. VGGT coordinates
-remain in their own scale and do not initialize or modify the scene point cloud.
-
-To generate this cache offline, use the migrated VADT generator with an
-experiment configuration plus `data.vggt_prediction_generation` settings.
-Two preprocessing configurations inherit the training examples, so their
-`source_path`, selected frames and cameras stay aligned:
+使用 [StreetGaussians c343613](https://github.com/zju3dv/street_gaussians/tree/c343613afadcb0006b1dfd1ffa8597132f662d26)。仅需在线补点时，在 YAML 顶层设置 `vad_export: false`。
 
 ```bash
-# From the VAD-GS repository root; validate inputs without loading the model.
-python script/generate_vggt_visibility.py --config configs/preprocess/vggt_waymo_train_021.yaml --dry-run
-
-# Run once in the existing VGGT-Omega inference environment.
-conda run -n playground python script/generate_vggt_visibility.py --config configs/preprocess/vggt_waymo_train_021.yaml
-conda run -n playground python script/generate_vggt_visibility.py --config configs/preprocess/vggt_nuscenes_train_000.yaml
+VAD=/path/to/VAD-GS
+HOST=/path/to/street_gaussians
+W=/path/to/work/street
+cd "$HOST"
+python -m pip install --no-build-isolation ./submodules/simple-knn \
+  ./submodules/diff-gaussian-rasterization "$VAD/submodules/MyPropagation"
+export PYTHONPATH="$HOST:$W:$VAD${PYTHONPATH:+:$PYTHONPATH}"
+python -m vad_completion.build "$VAD" "$HOST" "$W"
+python "$W/train_vad.py" --config /path/to/host.yaml
 ```
 
-Set `vggt_root` and `checkpoint` under `data.vggt_prediction_generation` for a
-different installation. Generation uses only this offline configuration and
-does not start an online worker. It requires images and binary sky masks
-(`sky_mask/` or `sky_masks/`, nonzero means sky), and writes the path specified
-by `data.vggt_predictions` (default: `source_path/predictions.npz`). Existing
-caches require `--overwrite` to replace. Visualization is disabled by default;
-set `visualize: true` for an Open3D preview. `relative_voxel_size` is measured
-relative to the median valid VGGT depth, matching VADT's current exporter.
+## OmniRe
 
-To generate visual outputs:
-```
-python render.py --config configs/example/nuscenes_train_000.yaml mode evaluate
+使用 [DriveStudio e59bda4](https://github.com/ziyc/drivestudio/tree/e59bda4fa681f829dbb1d65f0de582b0f633c450)，另装 `addict` 和 `joblib`。实测环境为 PyTorch 2.1.2、CUDA 11.8、gsplat 1.3.0、PyTorch3D 0.7.8。
+
+输入需含 `pointcloud.npz`，激光原点和辅助字段缺失时填零。指定同一序列的 COLMAP 目录，内含 `triangulated/sparse/model/`。
+
+```bash
+VAD=/path/to/VAD-GS
+HOST=/path/to/drivestudio
+W=/path/to/work/omnire
+cd "$HOST"
+export PYTHONPATH="$HOST:$W:$VAD${PYTHONPATH:+:$PYTHONPATH}"
+export OMNI_VAD_SCENE=/path/to/181 OMNI_COLMAP=/path/to/colmap OMNI_VISIBILITY="$W/visibility"
+python -m vad_completion.build "$VAD" "$HOST" "$W" --adapter omnire
+python -m vad_completion.prepare_omnire "$OMNI_VAD_SCENE" "$W/data/181" --frames 60  # 只需一次
+python "$W/train_vad.py" --config_file configs/omnire.yaml \
+  --output_root "$W/output" --project waymo --run_name plugin dataset=waymo/1cams \
+  data.scene_idx=181 data.data_root="$W/data" data.end_timestep=59 \
+  data.pixel_source.test_image_stride=4 render.render_full=false render.render_novel=null logging.vis_freq=-1
 ```
 
-For evaluation:
-```
-python metrics.py --config configs/example/nuscenes_train_000.yaml
-```
-
-
-### Citation
-
-If you find this code useful for your research, please use the following BibTeX entry.
-
-```
-@inproceedings{zhang2025vadgs,
-    title={VAD-GS: Visibility-Aware Densification for 3D Gaussian Splatting in Dynamic Urban Scenes}, 
-    author={Yikang Zhang and Rui Fan},
-    booktitle={Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
-    pages={},
-    year={2026}
-}
-```
+两个宿主均可用 `python -m vad_completion.export /path/to/run/added_points /path/to/new_clouds` 导出分层 PLY。背景用世界坐标，车辆用各自的局部坐标。
