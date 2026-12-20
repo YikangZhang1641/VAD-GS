@@ -110,7 +110,7 @@ def _greedy_information(information, precision, count, require_pair=False):
 def sample_viewset_from_fisher(current_view, missing_uv, cameras, render_cache, trellis, voxel_info, feature_cache, N=4, noise_std=0.05, point_obs_ratio=0.5):
     """Return reference + sources and diagnostics, without rendering or training.
 
-    Trellis supplies metric voxel depth and visibility. Otherwise triangulate
+    Keep metric voxel depth, supplement sparse visibility from VGGT. Without depth, triangulate
     corresponding prior pixels using the actual camera poses. Never initialize
     geometry from low-acc rendered depth or arbitrary-scale VGGT coordinates.
     """
@@ -133,15 +133,24 @@ def sample_viewset_from_fisher(current_view, missing_uv, cameras, render_cache, 
     covisible = np.zeros((len(candidates), len(uv)), dtype=bool)
     if voxel.any():
         local_ids = sources[uv[voxel, 1], uv[voxel, 0]]
-        covisible[:, voxel] = visibility[visible_ids[local_ids]][:, candidates].T
-    for i in np.flatnonzero(~voxel):
+        valid_ids = (local_ids >= 0) & (local_ids < len(visible_ids))
+        covisible[:, np.flatnonzero(voxel)[valid_ids]] = visibility[visible_ids[local_ids[valid_ids]]][:, candidates].T
+    # Only augment targets without a pair. Keep any original source and metric Z.
+    sparse = covisible.sum(axis=0) < 2
+    added = np.zeros_like(covisible)
+    for i in np.flatnonzero(sparse):
         views = get_vggt_pixel_source_views(ref, voxel_info, int(uv[i, 0]), int(uv[i, 1]))
-        covisible[:, i] = np.isin(candidates, views)
+        added[:, i] = np.isin(candidates, views) & ~covisible[:, i]
+    covisible |= added
     # Retain the existing selectors' minimum co-visibility coverage criterion.
     coverage = covisible.sum(axis=1)
     keep = (coverage > 0) & (coverage >= coverage.max(initial=0) * point_obs_ratio)
+    # A common surface can otherwise suppress every source of a small hole.
+    recovered = voxel & sparse & (covisible.sum(axis=0) >= 2)
+    keep |= covisible[:, recovered].any(axis=1)
     candidates = np.asarray(candidates, dtype=np.int64)[keep]
     covisible = covisible[keep]
+    added = added[keep]
 
     # Recover prior depth in metric camera-Z by two-ray triangulation. Reject
     # parallel rays, negative depths and correspondences with >3 pixel error.
@@ -231,16 +240,23 @@ def sample_viewset_from_fisher(current_view, missing_uv, cameras, render_cache, 
             information[j] += weight * np.where(valid & np.isfinite(fisher), fisher, 0)
     selected, gains, final_precision = _greedy_information(information, initial_precision, N, require_pair=True)
     views = [int(current_view)] + candidates[selected].astype(int).tolist()
+    selected_support = information[selected] > 0
+    supported_pair = selected_support.sum(axis=0) >= 2
+    uses_prior = (selected_support & added[selected]).any(axis=0)
     stats = {
         "method": "fisher",
         "targets": len(uv),
         "anchored_targets": int(anchored.sum()),
         "voxel_targets": int(voxel.sum()),
+        "voxel_without_pair": int((voxel & sparse).sum()),
+        "voxel_pair_candidates_from_prior": int(recovered.sum()),
+        "voxel_pair_selected_with_prior": int((voxel & supported_pair & uses_prior).sum()),
+        "prior_sources_used": candidates[selected][(selected_support & added[selected]).any(axis=1)].astype(int).tolist(),
         "candidates": len(candidates),
         "sources": views[1:],
         "targets_with_sources": int(covisible.any(axis=0).sum()),
         "informative_targets": int((information > 0).any(axis=0).sum()),
-        "targets_with_two_selected_sources": int(((information[selected] > 0).sum(axis=0) >= 2).sum()),
+        "targets_with_two_selected_sources": int(supported_pair.sum()),
         "recoverable_marginal_gains": gains,
         "lambda_initial": initial_precision.tolist(),
         "lambda_final": final_precision.tolist(),

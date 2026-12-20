@@ -195,6 +195,9 @@ def training():
     training_args = cfg.train
     optim_args = cfg.optim
     data_args = cfg.data
+    lidar_depth_sampling = optim_args.lidar_depth_sampling
+    if lidar_depth_sampling not in ('native', 'resized'):
+        raise ValueError(f'Unknown LiDAR depth sampling: {lidar_depth_sampling}')
 
     start_iter = 0
     tb_writer = prepare_output_and_logger()
@@ -242,6 +245,11 @@ def training():
     l1 = scene.getTrainCameras().copy()
     l2 = scene.getTestCameras().copy()
     train_view_ids = [camera.id for camera in l1]
+    if optim_args.get('use_lidar_depth', False) and optim_args.lambda_depth_lidar > 0:
+        for cam in l1:
+            rays = cam.guidance.get('lidar_ray_mask')
+            if 'lidar_depth' not in cam.guidance or rays is None or not rays.any():
+                raise ValueError(f"LiDAR supervision enabled but no valid rays for {cam.image_name}")
     i,j = 0,0
     while (i < len(l1) and j < len(l2)):
         if l1[i].id < l2[j].id:
@@ -262,7 +270,7 @@ def training():
     train_stack_length = len(scene.getTrainCameras())
     view_stack_iter = start_iter // train_stack_length
 
-    propagation_progress = optim_args.get('propagation_progress', [0.05, 0.15, 0.30, 0.45])
+    propagation_progress = optim_args.get('propagation_progress', [0.1, 0.2, 0.4, 0.8])
     opacity_reset_until_iter = optim_args.get('opacity_reset_until_iter', optim_args.densify_until_iter)
     opacity_reset_iters = list(range(optim_args.opacity_reset_interval,
                                     opacity_reset_until_iter, optim_args.opacity_reset_interval))
@@ -290,6 +298,17 @@ def training():
                 break
             stack_id += 1
     propagation_stack_iters = sorted(set(propagation_stack_iters))
+    if propagation_stack_iters and not optim_args.skip_view_selection and data_args.vggt_predictions:
+        prior = dataset.scene_info.metadata.get('vggt_voxel_info')
+        if prior is None or sorted(prior['prediction_to_scene_view']) != sorted(train_view_ids):
+            raise ValueError("Active completion requires a VGGT cache for exactly the training views. "
+                             "Set data.vggt_predictions to '' only for an explicit no-prior ablation.")
+        for cam in l1:
+            ids = cam.guidance.get('vggt_voxel_id')
+            if (prior['scene_image_names'][cam.id] != cam.image_name or ids is None
+                    or not (ids >= 0).any() or ids.max() >= len(prior['vggt_voxel_points'])):
+                raise ValueError(f"Missing or invalid VGGT guidance for {cam.image_name}")
+        print(f'VGGT training split verified: {len(train_view_ids)} views')
     print(f'Active reconstruction stacks (stack, start iteration): '
           f'{[(stack_id, (stack_id - 1) * train_stack_length + 1) for stack_id in propagation_stack_iters]}')
 
@@ -341,6 +360,7 @@ def training():
         gt_image = gt_image.cuda(non_blocking=True) if not gt_image.is_cuda else gt_image
         loss_mask = viewpoint_cam.guidance['mask'] if 'mask' in viewpoint_cam.guidance else torch.ones_like(gt_image[0:1]).bool()
         loss_mask = loss_mask.cuda(non_blocking=True) if not loss_mask.is_cuda else loss_mask
+        lidar_depth = None
         if 'lidar_depth' in viewpoint_cam.guidance:
             lidar_depth = viewpoint_cam.guidance['lidar_depth']
             lidar_depth = lidar_depth.cuda(non_blocking=True) if not lidar_depth.is_cuda else lidar_depth
@@ -454,7 +474,7 @@ def training():
                         device=image.device, dtype=sample_depth.dtype)
 
                     # 无有效渲染深度时保留未知，避免将待验收目标误判为已覆盖。
-                    sample_voxel_comparable = sample_background & (sample_voxel_depth > 0) # & sample_render_valid
+                    sample_voxel_comparable = sample_background & torch.isfinite(sample_voxel_depth) & (sample_voxel_depth > 0)
                     # 保留 voxel 是否存在的信息供视角选择，只对非低 acc 点进行深度比较。
                     sample_voxel_check = sample_voxel_comparable & ~sample_low_acc & torch.isfinite(sample_depth) & (sample_depth > 0)
                     sample_vacancy_state[sample_voxel_check] = (
@@ -642,24 +662,26 @@ def training():
 
                             voxel_missing = segment_missing & sampled_has_voxel
                             if voxel_missing.any():
-                                voxel_sources = np.unique(local_voxel_sources[sample_y[voxel_missing], sample_x[voxel_missing]])
-                                voxel_sources = voxel_sources[voxel_sources >= 0]
-                                voxel_selection = np.zeros_like(local_visible_voxels, dtype=np.bool_)
-                                # depth_source 是可见体素子集内的索引，先还原为 trellis 全局索引。
-                                voxel_selection[local_visible_ids[voxel_sources]] = True
-                                if voxel_selection.any() and local_trellis.get_visibility()[voxel_selection].any():
-                                    if completion_view_selection == 'fisher':
-                                        trellis_ref_src_views, selection_stats = sample_viewset_from_fisher(
-                                            current_view, np.column_stack((sample_x[voxel_missing], sample_y[voxel_missing])),
-                                            viewpoint_full_stack, render_cache, local_trellis, sample_voxel_info,
-                                            fisher_feature_cache, N=4)
-                                        selection_stats.update(iteration=iteration, view_id=current_view, region='voxel')
-                                        with open(os.path.join(cfg.model_path, 'view_selection.jsonl'), 'a') as handle:
-                                            handle.write(json.dumps(selection_stats, allow_nan=False) + '\n')
-                                    else:
+                                if completion_view_selection == 'fisher':
+                                    trellis_ref_src_views, selection_stats = sample_viewset_from_fisher(
+                                        current_view, np.column_stack((sample_x[voxel_missing], sample_y[voxel_missing])),
+                                        viewpoint_full_stack, render_cache, local_trellis, sample_voxel_info,
+                                        fisher_feature_cache, N=4)
+                                    selection_stats.update(iteration=iteration, view_id=current_view, region='voxel')
+                                    with open(os.path.join(cfg.model_path, 'view_selection.jsonl'), 'a') as handle:
+                                        handle.write(json.dumps(selection_stats, allow_nan=False) + '\n')
+                                else:
+                                    voxel_sources = np.unique(local_voxel_sources[sample_y[voxel_missing], sample_x[voxel_missing]])
+                                    voxel_sources = voxel_sources[voxel_sources >= 0]
+                                    voxel_selection = np.zeros_like(local_visible_voxels, dtype=np.bool_)
+                                    # depth_source 是可见体素子集内的索引，先还原为 trellis 全局索引。
+                                    voxel_selection[local_visible_ids[voxel_sources]] = True
+                                    trellis_ref_src_views = None
+                                    if voxel_selection.any() and local_trellis.get_visibility()[voxel_selection].any():
                                         trellis_ref_src_views, _, _ = local_trellis.sample_viewset_from_obj_mask(
                                             current_view, voxel_selection, point_obs_ratio=0.5, N=4)
                                         trellis_ref_src_views = [current_view] + [int(v) for v in trellis_ref_src_views[1:] if v in sample_allowed_views]
+                                if trellis_ref_src_views is not None:
                                     segment_viewsets.append((trellis_ref_src_views, voxel_missing))
 
                             prior_missing = segment_missing & ~sampled_has_voxel
@@ -820,7 +842,7 @@ def training():
                                 fallback_views = [int(v) for v in train_view_ids if v in obj_views and v not in ref_src_views]
                                 fallback_views.sort(key=lambda v: (
                                     abs(viewpoint_full_stack[v].meta['frame_idx'] - viewpoint_cam.meta['frame_idx']),
-                                    -obj_views[v][0]))
+                                    -int(obj_views[v][0])))
                                 ref_src_views.extend(fallback_views[:5 - len(ref_src_views)])
                             missing_uv = completion_attempt_uv(
                                 completion_pending, current_view, obj_name,
@@ -955,9 +977,27 @@ def training():
             depth_valid_mask = (loss_mask & torch.isfinite(depth_render) & (depth_render > 0.)
                                 & torch.isfinite(depth_acc) & (depth_acc > 0.8))
             if optim_args.use_lidar_depth and lidar_depth is not None:           
-                depth_mask = depth_valid_mask & torch.isfinite(lidar_depth) & (lidar_depth > 0.)
-                expected_depth = depth_render[depth_mask] / depth_acc[depth_mask]
-                depth_error = torch.abs(expected_depth - lidar_depth[depth_mask])
+                if lidar_depth_sampling == 'native':
+                    lidar_uv = viewpoint_cam.guidance['lidar_uv'].to(image.device, non_blocking=True)
+                    lidar_values = viewpoint_cam.guidance['lidar_depth_values'].to(image.device, non_blocking=True)
+                    lidar_ray_mask = viewpoint_cam.guidance['lidar_ray_mask'].to(image.device, non_blocking=True)
+                    # 用原始 mask 判断原始射线，避免缩小后的 mask 掩盖细小有效区域。
+                    sampled_depth = depth_render[0, lidar_uv[:, 1], lidar_uv[:, 0]][lidar_ray_mask]
+                    sampled_acc = depth_acc[0, lidar_uv[:, 1], lidar_uv[:, 0]][lidar_ray_mask]
+                    sampled_lidar = lidar_values[lidar_ray_mask]
+                    lidar_point_count = lidar_values.numel()
+                else:
+                    lidar_hits = torch.isfinite(lidar_depth) & (lidar_depth > 0.)
+                    lidar_roi = lidar_hits & loss_mask
+                    sampled_depth = depth_render[lidar_roi]
+                    sampled_acc = depth_acc[lidar_roi]
+                    sampled_lidar = lidar_depth[lidar_roi]
+                    lidar_point_count = int(lidar_hits.sum().item())
+                valid_render = (torch.isfinite(sampled_depth) & (sampled_depth > 0.)
+                                & torch.isfinite(sampled_acc) & (sampled_acc > 1e-6))
+                depth_mask = valid_render & (sampled_acc > 0.8)
+                expected_depth = sampled_depth[depth_mask] / sampled_acc[depth_mask]
+                depth_error = torch.abs(expected_depth - sampled_lidar[depth_mask])
                 if depth_error.numel() >= 2:
                     depth_error, _ = torch.topk(depth_error, int(0.95 * depth_error.size(0)), largest=False)
                     lidar_depth_loss = depth_error.mean()
@@ -966,20 +1006,12 @@ def training():
 
                 if iteration == 1 or iteration % 100 == 0:
                     with torch.no_grad():
-                        lidar_hits = torch.isfinite(lidar_depth) & (lidar_depth > 0.)
-                        lidar_roi = lidar_hits & loss_mask
-                        sampled_acc = depth_acc[lidar_roi]
                         finite_acc = sampled_acc[torch.isfinite(sampled_acc)]
                         acc_groups = [sampled_acc <= 0.5,
                                       (sampled_acc > 0.5) & (sampled_acc <= 0.8),
                                       (sampled_acc > 0.8) & (sampled_acc <= 0.95),
                                       sampled_acc > 0.95]
                         acc_groups = [group & torch.isfinite(sampled_acc) for group in acc_groups]
-                        sampled_depth = depth_render[lidar_roi]
-                        sampled_lidar = lidar_depth[lidar_roi]
-                        valid_render = (torch.isfinite(sampled_depth)
-                                        & (sampled_depth > 0.)
-                                        & torch.isfinite(sampled_acc) & (sampled_acc > 1e-6))
                         group_mae = []
                         group_counts = []
                         for group in acc_groups:
@@ -993,8 +1025,14 @@ def training():
                         depth_stats = dict(
                             iteration=iteration, view_id=int(viewpoint_cam.id),
                             image_name=viewpoint_cam.image_name, resolution=list(lidar_depth.shape[-2:]),
-                            lidar_points=int(lidar_hits.sum().item()),
-                            lidar_points_in_loss_mask=int(lidar_roi.sum().item()),
+                            sampling=lidar_depth_sampling,
+                            native_lidar_points=int(viewpoint_cam.guidance['lidar_depth_values'].numel()),
+                            resized_lidar_points=int((torch.isfinite(lidar_depth) & (lidar_depth > 0.)).sum().item()),
+                            lidar_points=lidar_point_count,
+                            lidar_points_in_loss_mask=sampled_lidar.numel(),
+                            excluded_by_mask_or_bounds=lidar_point_count - sampled_lidar.numel(),
+                            excluded_by_invalid_render=int((~valid_render).sum().item()),
+                            excluded_by_acc=int((valid_render & (sampled_acc <= 0.8)).sum().item()),
                             valid_render_points=int(valid_render.sum().item()),
                             supervised_before_trim=n_valid, supervised_after_trim=n_used,
                             acc_bins=['<=0.5', '(0.5,0.8]', '(0.8,0.95]', '>0.95'],

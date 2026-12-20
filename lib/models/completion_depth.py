@@ -9,6 +9,18 @@ def numpy(value):
     return value.detach().cpu().numpy() if torch.is_tensor(value) else np.asarray(value)
 
 
+def project_lidar_depth(guidance, shape):
+    """Rasterize native rays once per camera. Keep the nearest positive Z on collisions."""
+    uv = numpy(guidance['lidar_uv'])
+    z = numpy(guidance['lidar_depth_values'])
+    valid = numpy(guidance['lidar_ray_mask']) & np.isfinite(z) & (z > 0)
+    u, v = uv[valid].T
+    depth = np.full(shape, np.inf, dtype=np.float32)
+    np.minimum.at(depth, (v, u), z[valid])
+    depth[~np.isfinite(depth)] = 0
+    return depth
+
+
 def _entry(layer, view, cameras, pose, layer_mask):
     camera = cameras[view]
     shape = (camera.image_height, camera.image_width)
@@ -32,10 +44,12 @@ def _entry(layer, view, cameras, pose, layer_mask):
                       photo_cost=np.full(shape, np.nan, np.float16), group=np.zeros(shape, np.int32),
                       last_support=np.zeros(shape, np.uint8), last_comparable=np.zeros(shape, np.uint8),
                       last_occluded=np.zeros(shape, np.uint8))
-        # LiDAR is already projected/resized to this camera's camera-Z grid.
-        # Never interpolate/dilate sparse measurements into unmeasured pixels.
-        if 'lidar_depth' in camera.guidance:
-            lidar = numpy(camera.guidance['lidar_depth']).reshape(shape)
+        # Background and actors share the z-buffer, then apply their own masks.
+        if 'lidar_uv' in camera.guidance or 'lidar_depth' in camera.guidance:
+            if 'lidar_completion_depth' not in camera.guidance:
+                camera.guidance['lidar_completion_depth'] = torch.from_numpy(
+                    project_lidar_depth(camera.guidance, shape))
+            lidar = numpy(camera.guidance['lidar_completion_depth'])
             measured = numpy(layer_mask(view)).astype(bool) & np.isfinite(lidar) & (lidar > 0)
             arrays['depth'][measured] = lidar[measured]
             arrays['kind'][measured] = 4  # 0 unknown, 1 MVS, 2 mono, 3 ambiguous, 4 LiDAR.

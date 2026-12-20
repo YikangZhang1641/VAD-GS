@@ -77,6 +77,7 @@ cfg.optim.lambda_sky_scale = []
 cfg.optim.lambda_semantic = 0.
 cfg.optim.lambda_reg = 0.
 cfg.optim.lambda_depth_lidar = 0.
+cfg.optim.lidar_depth_sampling = 'native'  # 'native' rays or legacy 'resized' depth map
 cfg.optim.lambda_depth_mono = 0.
 cfg.optim.lambda_normal_mono = 0.
 cfg.optim.lambda_color_correction = 0.

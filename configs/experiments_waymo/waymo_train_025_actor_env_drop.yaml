@@ -1,0 +1,127 @@
+# Requires the queued preprocessing in output/region_drop_train025_20261216.
+# Run through that experiment's train_entry.py for front/side PatchMatch shape compatibility.
+task: waymo_exp
+source_path: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/data/drop/025
+exp_name: train025_actor_env_drop
+data:
+  split_test: 4
+  split_train: -1
+  type: Waymo
+  white_background: false
+  selected_frames:
+  - 0
+  - 80
+  cameras:
+  - 0
+  - 2
+  - 4
+  extent: 10
+  use_colmap: true
+  filter_colmap: true
+  box_scale: 1.5
+  shuffle: false
+  vggt_predictions: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/priors/train_only/predictions.npz
+  ablation_background_ply: ''
+  load_pcd_from: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/initialization/drop
+  regenerate_pcd: false
+  dataset: waymo
+model:
+  gaussian:
+    sh_degree: 1
+    fourier_dim: 5
+    fourier_scale: 1.0
+    flip_prob: 0.0
+  nsg:
+    include_bkgd: true
+    include_obj: true
+    include_sky: true
+    opt_track: true
+    flatten_loss: true
+train:
+  iterations: 50000
+  test_iterations:
+  - 7000
+  - 30000
+  - 50000
+  save_iterations:
+  - 50000
+  checkpoint_iterations:
+  - 10000
+  - 30000
+  - 50000
+  start_checkpoint: null
+optim:
+  hard_depth_start: 0
+  hard_depth_end: 24000
+  error_tolerance: 0.01
+  prune_box_interval: 100
+  densification_interval: 100
+  prop_voxel_interval: 5
+  densify_from_iter: 500
+  densify_grad_threshold_bkgd: 0.001
+  densify_grad_abs_bkgd: true
+  densify_grad_threshold_obj: 0.0002
+  densify_grad_abs_obj: false
+  densify_until_iter: 25000
+  propagated_iteration_begin: 0
+  propagated_iteration_end: 10000
+  propagation_interval: 29
+  feature_lr: 0.0025
+  max_screen_size: 20
+  min_opacity: 0.01
+  opacity_lr: 0.05
+  opacity_reset_interval: 3000
+  percent_big_ws: 0.1
+  percent_dense: 0.01
+  position_lr_delay_mult: 0.01
+  position_lr_final: 1.6e-06
+  position_lr_init: 1.6e-05
+  position_lr_max_steps: 50000
+  rotation_lr: 0.001
+  scaling_lr: 0.005
+  semantic_lr: 0.01
+  lambda_dssim: 0.2
+  lambda_sky: 0.05
+  lambda_mask: 0.1
+  lambda_reg: 0.1
+  lambda_depth_lidar: 0.1
+  track_position_lr_delay_mult: 0.01
+  track_position_lr_init: 0.005
+  track_position_lr_final: 5.0e-05
+  track_position_max_steps: 30000
+  track_rotation_lr_delay_mult: 0.01
+  track_rotation_lr_init: 0.001
+  track_rotation_lr_final: 1.0e-05
+  track_rotation_max_steps: 30000
+  normal_loss: true
+  use_voxel_depth: false
+  use_lidar_depth: true
+  skip_view_selection: false
+  completion_view_selection: fisher
+  propagation_progress:
+  - 0.05
+  - 0.15
+  - 0.3
+  - 0.45
+  - 0.6
+  - 0.8
+  opacity_reset_until_iter: 25000
+  propagation_radius_begin_stack: 20
+  propagation_radius_end_stack: 165
+  ablation_active_completion: true
+render:
+  fps: 24
+  concat_cameras:
+  - 4
+  - 2
+  - 0
+  render_normal: true
+workspace: /home/zyk/Ext/Projects/VAD-GS
+resume: false
+gpus:
+- 0
+seed: 0
+model_path: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/runs/vadgs_drop
+record_dir: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/runs/vadgs_drop/record
+trained_model_dir: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/runs/vadgs_drop/trained_model
+point_cloud_dir: /home/zyk/Ext/Projects/VAD-GS/output/region_drop_train025_20261216/runs/vadgs_drop/point_cloud

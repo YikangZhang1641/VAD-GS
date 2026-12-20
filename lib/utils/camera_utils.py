@@ -162,6 +162,31 @@ def loadCam(cam_info: CameraInfo, resolution_scale, scale=1.0):
 
     image = PILtoTorch(cam_info.image, resolution, resize_mode=Image.BILINEAR)[:3, ...]
     guidance = loadguidance(cam_info.guidance, resolution)
+    if 'lidar_depth' in cam_info.guidance:
+        native_depth = np.asarray(cam_info.guidance['lidar_depth'])
+        lidar_y, lidar_x = np.nonzero(np.isfinite(native_depth) & (native_depth > 0.))
+        native_uv = np.column_stack((lidar_x, lidar_y, np.ones(len(lidar_x))))
+        if cam_info.K is not None:
+            render_uv = native_uv @ (K @ np.linalg.inv(cam_info.K)).T
+            render_uv = render_uv[:, :2] / render_uv[:, 2:3]
+        else:
+            render_uv = native_uv[:, :2] * scale
+        ray_mask = (np.isfinite(render_uv).all(axis=1)
+                    & (render_uv[:, 0] >= -1e-6) & (render_uv[:, 0] < resolution[0])
+                    & (render_uv[:, 1] >= -1e-6) & (render_uv[:, 1] < resolution[1]))
+        if 'mask' in cam_info.guidance:
+            native_mask = np.asarray(cam_info.guidance['mask'])
+            if native_mask.ndim == 3:
+                native_mask = native_mask[..., 0]
+            assert native_mask.shape == native_depth.shape
+            ray_mask &= native_mask[lidar_y, lidar_x].astype(np.bool_)
+        render_uv = np.rint(np.where(np.isfinite(render_uv), render_uv, 0)).astype(np.int64)
+        render_uv[:, 0] = render_uv[:, 0].clip(0, resolution[0] - 1)
+        render_uv[:, 1] = render_uv[:, 1].clip(0, resolution[1] - 1)
+        # 每条原始有效射线保留一项；同像素多点不 scatter、不覆盖、不平均 GT 深度。
+        guidance['lidar_uv'] = torch.from_numpy(render_uv)
+        guidance['lidar_depth_values'] = torch.from_numpy(native_depth[lidar_y, lidar_x].astype(np.float32))
+        guidance['lidar_ray_mask'] = torch.from_numpy(ray_mask)
     cam_info.guidance.clear()
 
     cam = Camera(

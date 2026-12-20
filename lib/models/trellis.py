@@ -216,7 +216,6 @@ class GrapeTrellis:
         mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.01)
         if cfg.data.type == 'DriveStudio' and cfg.data.get('dataset', 'nuscenes') == 'nuscenes':
             mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.2333)
-            mask_visible = np.logical_and(mask_visible, actor_view_mask) # 遮挡关系. zyk: nuscenes过于稀疏，先这样尝试，后续按visibility应当删除
 
         # corners_2d = np.round(corners_2d[mask_visible]).astype(int)
         voxel_depth_value, voxel_depth_source = parallel_rasterize(corners_2d[mask_visible], tmp[mask_visible,0,2], img_H, img_W)
