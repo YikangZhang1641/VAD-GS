@@ -644,15 +644,31 @@ def _select_dataset_inputs(source_path, data):
         from script.nuscenes.vggt_visibility_input import select_inputs
     else:
         raise ValueError(f"Unsupported VGGT input data.type: {data['type']!r}")
-    return select_inputs(source_path, data)
+    images, names, masks, kind = select_inputs(source_path, data)
+    # Staged training-only directories may omit the split entirely.
+    split = data.get("split_setting", "")
+    test_every, train_every = data.get("split_test", -1), data.get("split_train", -1)
+    if not split and test_every <= 0 and train_every <= 0:
+        return images, names, masks, kind
+
+    from lib.utils.data_utils import get_val_frames
+    start, end = data["selected_frames"]
+    train, _ = get_val_frames(end - start + 1, test_every, train_every, split)
+    expected = {(start + frame, cam) for frame in train for cam in data["cameras"]}
+    keys = [tuple(map(int, Path(name).stem.split("_"))) for name in names]
+    keep = [i for i, key in enumerate(keys) if key in expected]
+    if not keep or len(keep) != len(expected) or expected.difference(keys):
+        raise ValueError("Missing or duplicate training views for the requested VGGT split")
+    return [images[i] for i in keep], [names[i] for i in keep], [masks[i] for i in keep], kind
 
 
-def load_generation_settings(config_path):
-    config = _load_config(config_path)
+def load_generation_settings(config_path, train_config=None):
+    config = _load_config(train_config or config_path)
     workspace = Path(config.get("workspace", os.getcwd())).expanduser().resolve()
     source_path = _resolve_path(config["source_path"], workspace)
     data = config["data"]
-    generation = data.get("vggt_prediction_generation", {})
+    generation_data = _load_config(config_path)["data"] if train_config else data
+    generation = generation_data.get("vggt_prediction_generation", {})
     checkpoint = generation.get("checkpoint")
     if not checkpoint:
         raise ValueError("Set data.vggt_prediction_generation.checkpoint")
@@ -690,6 +706,7 @@ def load_generation_settings(config_path):
 def parse_args():
     parser = argparse.ArgumentParser(description="Generate offline VGGT-Omega pixel visibility for VAD-GS.")
     parser.add_argument("--config", required=True, help="Experiment YAML or a preprocessing YAML inheriting it.")
+    parser.add_argument("--train-config", help="Use this training YAML for the scene, split and cache path.")
     parser.add_argument("--dry-run", action="store_true", help="Check input selection and paths without loading the model or writing output.")
     parser.add_argument("--overwrite", action="store_true", help="Replace an existing prediction cache.")
     return parser.parse_args()
@@ -697,7 +714,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    settings = load_generation_settings(args.config)
+    settings = load_generation_settings(args.config, args.train_config)
     output_path = Path(settings["output"])
     if not Path(settings["checkpoint"]).is_file():
         raise FileNotFoundError(f"VGGT checkpoint not found: {settings['checkpoint']}")

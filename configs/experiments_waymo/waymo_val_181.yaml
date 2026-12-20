@@ -1,8 +1,9 @@
 task: waymo_exp
 source_path: ./data/waymo/validation/181
-exp_name: waymo_val_181
+exp_name: waymo_val_181_native
 
 data:
+  vggt_predictions: predictions_train.npz
   split_train: -1
   split_test: 4
   type: Waymo
@@ -10,6 +11,7 @@ data:
   selected_frames: [0, 160]
   cameras: [0]
   use_tracker: false
+  sam_id_map: [[1, 0], [4, 21], [6, 15]]  # SAM instance ID to Waymo track ID
   extent: 20
   use_colmap: true
 
@@ -30,9 +32,11 @@ train:
   checkpoint_iterations: [30000]
 
 optim:
+  street_gaussian_loss: true
+  lidar_depth_sampling: native
   hard_depth_start: 0
-  hard_depth_end: 24000
-  normal_loss: true
+  hard_depth_end: 0
+  normal_loss: false
   use_voxel_depth: false
   use_lidar_depth: true
   skip_view_selection: false

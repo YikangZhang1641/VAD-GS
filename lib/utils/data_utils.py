@@ -1,13 +1,7 @@
 import numpy as np
-import torch
-import os
-import math
-from lib.utils.graphics_utils import focal2fov
-from lib.datasets.base_readers import CameraInfo
-from PIL import Image
-from tqdm import tqdm
 
 def to_cuda(batch):
+    import torch
     if isinstance(batch, tuple) or isinstance(batch, list):
         batch = [to_cuda(b) for b in batch]
         return batch

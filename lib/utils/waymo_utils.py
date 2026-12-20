@@ -130,10 +130,7 @@ def get_obj_pose_tracking(datadir, selected_frames, ego_poses, cameras=[0, 1, 2,
     
     start_frame, end_frame = selected_frames[0], selected_frames[1]
 
-    image_dir = os.path.join(datadir, 'images')
-    n_cameras = 5
-    n_images = len(os.listdir(image_dir))
-    n_frames = n_images // n_cameras
+    n_frames = len(ego_poses)
     n_obj_in_frame = np.zeros(n_frames)
     
     for tracklet in tracklets_str:
@@ -460,19 +457,17 @@ def generate_dataparser_outputs(
     
     image_dir = os.path.join(datadir, 'images')
     image_filenames_all = sorted(glob(os.path.join(image_dir, '*.png')))
-    num_frames_all = len(image_filenames_all) // 5
+    intrinsics, extrinsics, ego_frame_poses, ego_cam_poses = load_camera_info(datadir)
     num_cameras = len(cameras)
     
     if selected_frames is None:
         start_frame = 0
-        end_frame = num_frames_all - 1
+        end_frame = len(ego_frame_poses) - 1
         selected_frames = [start_frame, end_frame]
     else:
         start_frame, end_frame = selected_frames[0], selected_frames[1]
     num_frames = end_frame - start_frame + 1
 
-    # load calibration and ego pose
-    intrinsics, extrinsics, ego_frame_poses, ego_cam_poses = load_camera_info(datadir)    
     # intrinsics 内参，
     # extrinsics 首帧各 cam 对 ego 相对位姿，
     # ego_frame_poses 世界坐标系 cam0 位姿，

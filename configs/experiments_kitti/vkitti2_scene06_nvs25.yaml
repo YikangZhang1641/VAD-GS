@@ -1,4 +1,5 @@
 parent_cfg: configs/experiments_kitti/vkitti2_scene06_nvs75.yaml
-exp_name: vkitti2_scene06_nvs25
+exp_name: vkitti2_scene06_nvs25_native
 data:
+  vggt_predictions: predictions_nvs25.npz
   split_setting: nvs-25

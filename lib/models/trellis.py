@@ -180,7 +180,6 @@ class GrapeTrellis:
     def render_voxel_depth(self, current_view, img_H, img_W, K, obj_rots=None, obj_trans=None):
         actor_positions = self.get_voxel_center_xyz()
         actor_colors = self.get_voxel_color()
-        actor_view_mask = self.get_visibility()[:, current_view]
 
         # track_id = obj_model.track_id
         # obj_rot = gaussians.actor_pose.get_tracking_rotation(track_id, viewpoint_cam)
@@ -216,6 +215,8 @@ class GrapeTrellis:
         mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.01)
         if cfg.data.type == 'DriveStudio' and cfg.data.get('dataset', 'nuscenes') == 'nuscenes':
             mask_visible = np.logical_and(mask_visible, tmp[:,0,2] > 0.2333)
+        elif cfg.data.type == 'Waymo' and obj_rots is None:
+            mask_visible &= self.get_visibility()[:, current_view].astype(bool)
 
         # corners_2d = np.round(corners_2d[mask_visible]).astype(int)
         voxel_depth_value, voxel_depth_source = parallel_rasterize(corners_2d[mask_visible], tmp[mask_visible,0,2], img_H, img_W)

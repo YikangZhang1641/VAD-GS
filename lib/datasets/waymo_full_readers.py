@@ -36,6 +36,11 @@ def readWaymoFullInfo(path, images='images', split_train=-1, split_test=-1, **kw
     
     # dynamic mask
     dynamic_mask_dir = os.path.join(path, 'sam_masks')
+    sam_id_map = cfg.data.get('sam_id_map', [])
+    if sam_id_map:
+        sam_lut = np.arange(256, dtype=np.uint8)
+        for instance_id, track_id in sam_id_map:
+            sam_lut[instance_id] = track_id
     bkgd_mask_dir = os.path.join(path, 'sam_bkgd_masks')
     load_dynamic_mask = True
 
@@ -155,6 +160,8 @@ def readWaymoFullInfo(path, images='images', split_train=-1, split_test=-1, **kw
         if load_dynamic_mask:
             dynamic_mask_path = os.path.join(dynamic_mask_dir, f'{image_name}.png')
             dynamic_mask = cv2.imread(dynamic_mask_path)
+            if sam_id_map:
+                dynamic_mask = cv2.LUT(dynamic_mask, sam_lut)
             guidance['dynamic_mask'] = dynamic_mask
 
             seg_bkgd_mask_path = os.path.join(bkgd_mask_dir, f'{image_name}.png')

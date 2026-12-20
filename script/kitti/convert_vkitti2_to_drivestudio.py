@@ -12,6 +12,20 @@ import numpy as np
 from PIL import Image
 
 
+def kitti_ray_mask(points, camera_from_velo, real_k, real_size, virtual_k, valid):
+    """Transfer KITTI scan directions to the virtual camera, retaining virtual depth only."""
+    xyz = points @ camera_from_velo[:3, :3].T + camera_from_velo[:3, 3]
+    xyz = xyz[np.isfinite(xyz).all(axis=1) & (xyz[:, 2] > .1)]
+    rays = xyz[:, :2] / xyz[:, 2:]
+    uv = rays @ real_k[:2, :2].T + real_k[:2, 2]
+    rays = rays[((uv >= 0) & (uv < real_size)).all(axis=1)]
+    uv = np.floor(rays @ virtual_k[:2, :2].T + virtual_k[:2, 2]).astype(np.int64)
+    u, v = uv[((uv >= 0) & (uv < valid.shape[::-1])).all(axis=1)].T
+    mask = np.zeros_like(valid)
+    mask[v, u] = valid[v, u]
+    return mask
+
+
 def convert(args):
     source, output = args.source.resolve(), args.output.resolve()
     intrinsic_rows = np.loadtxt(source / 'intrinsic.txt', skiprows=1)
@@ -86,10 +100,21 @@ def convert(args):
         (output / 'instances' / (name + '.json')).write_text(json.dumps(values, indent=2))
     timestamps = {f'{frame:03d}': frame / 10. for frame in range(frame_count)}
     (output / 'timestamps.json').write_text(json.dumps({'FRAME': timestamps, '0': timestamps, '1': timestamps}))
+    if args.kitti_rays:
+        (output / 'lidar_depth_sparse').mkdir(exist_ok=True)
+        ray_cameras = []
+        for cam in cameras:
+            fx, fy, cx, cy = np.loadtxt(args.kitti_rays / 'intrinsics' / f'{cam}.txt')[:4]
+            real_k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.]])
+            real_ext = np.loadtxt(args.kitti_rays / 'extrinsics' / f'{cam}.txt')
+            with Image.open(args.kitti_rays / 'images' / f'{args.first_frame:03d}_{cam}.png') as image:
+                ray_cameras.append((np.linalg.inv(real_ext), real_k, image.size))
     pointcloud, projections = {}, {}
     for frame in range(args.first_frame, args.last_frame + 1):
+        if args.kitti_rays:
+            scan = np.fromfile(args.kitti_rays / 'lidar' / f'{frame:03d}.bin', dtype=np.float32).reshape(-1, 4)
         xyz_ego = []
-        depths, skies = [], []
+        depths, valid_maps = [], []
         for cam in cameras:
             stem = f'{frame:03d}_{cam}'
             rgb = source / f'frames/rgb/Camera_{cam}/rgb_{frame:05d}.jpg'
@@ -103,7 +128,7 @@ def convert(args):
             valid = (raw_depth > 0) & (raw_depth < 65535) & ~sky
             np.save(output / 'lidar_depth' / (stem + '.npy'), dict(mask=valid, value=depth[valid]))
             depths.append(depth)
-            skies.append(sky)
+            valid_maps.append(valid)
             instance = np.asarray(Image.open(source / f'frames/instanceSegmentation/Camera_{cam}/instancegt_{frame:05d}.png'))
             if instance.ndim != 2:
                 raise ValueError('Expected official indexed instance PNG')
@@ -117,10 +142,14 @@ def convert(args):
             for name in ['all', 'vehicle', 'human']:
                 mask = np.zeros_like(dynamic) if name == 'human' else dynamic
                 cv2.imwrite(str(output / 'dynamic_masks' / name / (stem + '.png')), mask.astype(np.uint8) * 255)
-            yy, xx = np.meshgrid(np.arange(0, depth.shape[0], args.pixel_stride),
-                                 np.arange(0, depth.shape[1], args.pixel_stride), indexing='ij')
-            take = valid[yy, xx]
-            u, v, z = xx[take], yy[take], depth[yy[take], xx[take]]
+            if args.kitti_rays:
+                sample = kitti_ray_mask(scan[:, :3], *ray_cameras[cam], intrinsics[cam], valid)
+                np.save(output / 'lidar_depth_sparse' / (stem + '.npy'), dict(mask=sample, value=depth[sample]))
+                v, u = np.nonzero(sample)
+            else:
+                v, u = np.nonzero(valid[::args.pixel_stride, ::args.pixel_stride])
+                v, u = v * args.pixel_stride, u * args.pixel_stride
+            z = depth[v, u]
             camera_xyz = np.column_stack((u, v, np.ones_like(u))) @ np.linalg.inv(intrinsics[cam]).T * z[:, None]
             points = camera_xyz @ extrinsics[cam][:3, :3].T + extrinsics[cam][:3, 3]
             xyz_ego.append(points.astype(np.float32))
@@ -136,7 +165,7 @@ def convert(args):
             ids = np.flatnonzero(good)
             u, v = xy[ids].T
             difference = np.abs(camera[ids, 2] - depths[cam][v, u])
-            visible = ~skies[cam][v, u] & (difference < np.maximum(.05, .02 * depths[cam][v, u]))
+            visible = valid_maps[cam][v, u] & (difference < np.maximum(.05, .02 * depths[cam][v, u]))
             ids = ids[visible]
             projection[ids, 3 * cam:3 * cam + 3] = np.column_stack((np.full(len(ids), cam), xy[ids])).astype(np.int16)
         pointcloud[frame], projections[frame] = points, projection
@@ -145,7 +174,8 @@ def convert(args):
     np.savez_compressed(output / 'pointcloud.npz', pointcloud=pointcloud, camera_projection=projections)
     report = dict(dataset='VKITTI2', source=str(source), frames=[args.first_frame, args.last_frame],
                   cameras=[0, 1], depth='official camera-Z, uint16 centimeters -> float32 meters',
-                  pointcloud_sampling_pixel_stride=args.pixel_stride, moving_actors=moving,
+                  pointcloud_sampling_pixel_stride=None if args.kitti_rays else args.pixel_stride,
+                  kitti_rays=str(args.kitti_rays) if args.kitti_rays else None, moving_actors=moving,
                   coordinate_frame='first left camera, ego forward/left/up',
                   masks='official sky and moving instance masks; SAM background generated separately',
                   reference='https://europe.naverlabs.com/proxy-virtual-worlds-vkitti-2/')
@@ -160,6 +190,7 @@ if __name__ == '__main__':
     parser.add_argument('--first-frame', type=int, default=0)
     parser.add_argument('--last-frame', type=int, default=237)
     parser.add_argument('--pixel-stride', type=int, default=4)
+    parser.add_argument('--kitti-rays', type=Path, help='Processed KITTI-MOT sequence for sparse initialization and supervision')
     arguments = parser.parse_args()
     if arguments.pixel_stride < 1:
         parser.error('--pixel-stride must be positive')

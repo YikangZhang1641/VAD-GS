@@ -83,10 +83,12 @@ For training:
 python train.py --config configs/example/nuscenes_train_000.yaml
 ```
 
-Optional offline VGGT-Omega pixel visibility (VADT `98540b1`): place a compact
-`predictions.npz` in the scene's `source_path`, or set `data.vggt_predictions` to
-an absolute path or a path relative to `source_path`. An empty value disables
-loading; a missing file leaves the lookup unavailable. Waymo and DriveStudio
+### Training configurations and VGGT visibility
+
+The full method uses a separate VGGT-Omega cache for each training split.
+Set `data.vggt_predictions` to an absolute path or a path relative to
+`source_path`. Training checks the cache against the exact set of training
+views. An empty path is reserved for explicit ablations. Waymo and DriveStudio
 readers load the pixel-to-voxel map into camera guidance and the voxel-to-view
 table into `dataset.scene_info.metadata["vggt_voxel_info"]`, independently of
 initial point-cloud generation. Existing point-cloud caches need no rebuild.
@@ -103,24 +105,42 @@ view_ids = get_vggt_pixel_source_views(
 
 Pixels use the current camera image resolution; crop, resize and padding are
 handled when loading camera guidance. Invalid pixels return an empty array.
-Returned IDs index the selected scene views (frame + camera, including any test
-views); filter to training views if needed. They represent views contributing to
+Returned IDs use scene-wide indexing (frame and camera). Only training images
+participate in inference. They represent views contributing to
 the same VGGT pseudo-voxel, with accuracy limited by voxel size. VGGT coordinates
 remain in their own scale and do not initialize or modify the scene point cloud.
 
 To generate this cache offline, use the migrated VADT generator with an
 experiment configuration plus `data.vggt_prediction_generation` settings.
-Two preprocessing configurations inherit the training examples, so their
-`source_path`, selected frames and cameras stay aligned:
+Pass the same training YAML to the generator and trainer. The generator reads
+model and chunk settings from `--config` and the dataset, split and destination
+from `--train-config`. Remove `--dry-run` after checking the input count and path.
 
 ```bash
-# From the VAD-GS repository root; validate inputs without loading the model.
-python script/generate_vggt_visibility.py --config configs/preprocess/vggt_waymo_train_021.yaml --dry-run
-
-# Run once in the existing VGGT-Omega inference environment.
-conda run -n playground python script/generate_vggt_visibility.py --config configs/preprocess/vggt_waymo_train_021.yaml
-conda run -n playground python script/generate_vggt_visibility.py --config configs/preprocess/vggt_nuscenes_train_000.yaml
+train_cfg=configs/experiments_waymo/waymo_val_026.yaml
+conda run -n playground python script/generate_vggt_visibility.py \
+    --config configs/preprocess/vggt_waymo_train_021.yaml --train-config "$train_cfg" --dry-run
+# After cache generation, use a fresh experiment directory.
+python train.py --config "$train_cfg"
 ```
+
+| Dataset | Training YAML | VGGT YAML under `configs/preprocess/` |
+|---|---|---|
+| Waymo | `configs/experiments_waymo/waymo_val_*.yaml` | `vggt_waymo_train_021.yaml` |
+| nuScenes (5 cameras) | `configs/cvpr/nuscenes0{0,1,3,4,5,6}_full.yaml` | `vggt_nuscenes_train_000.yaml` |
+| KITTI | `configs/example/kitti_mot_0006.yaml` (75%) or `configs/experiments_kitti/kitti_mot_0006_nvs*.yaml` | `vggt_kitti_mot_0006.yaml` |
+| VKITTI | `configs/experiments_kitti/vkitti2_scene06_nvs*.yaml` | `vggt_vkitti2_scene06.yaml` |
+
+The Waymo validation configs use box-based actor regularization and include
+low-opacity LiDAR rays. SAM masks still guide active completion. The other
+configs retain SAM regularization, the opacity cutoff, hard depth and normal
+supervision. All use native LiDAR samples and Fisher view selection.
+
+For VKITTI, pass `--kitti-rays data/kitti_mot/processed/0006` to
+`script/kitti/convert_vkitti2_to_drivestudio.py` when preparing a fresh scene.
+The converter samples virtual depths along real scan directions for both
+`pointcloud.npz` and `lidar_depth_sparse/`. Evaluation uses the complete
+virtual depth in `lidar_depth/`. Generate the remaining guidance before training.
 
 Set `vggt_root` and `checkpoint` under `data.vggt_prediction_generation` for a
 different installation. Generation uses only this offline configuration and

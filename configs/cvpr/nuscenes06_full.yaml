@@ -2,9 +2,10 @@ task: nuscenes06_cvpr
 # source_path: ./data/waymo/training/021
 # source_path: /home/zyk/Projects/_DL/_Reconstruction/drivestudio/data/waymo/processed/training/021
 source_path: ./data/nuscenes/processed_10Hz/mini/006
-exp_name: nuscenes06_full
+exp_name: nuscenes06_full_native
 
 data:
+  vggt_predictions: predictions_train_5cam.npz
   type: DriveStudio
   white_background: false
   split_test: 4
@@ -14,7 +15,7 @@ data:
 
   extent: 10
   use_colmap: true
-  filter_colmap: true
+  filter_colmap: false
   box_scale: 1.5
   shuffle: false
 
@@ -41,6 +42,9 @@ train:
   checkpoint_iterations: [4000, 8000, 16000, 24000, 30000]
 
 optim:
+  lidar_depth_sampling: native
+  completion_view_selection: fisher
+  propagation_progress: [0.1, 0.2, 0.4, 0.8]
   error_tolerance: 0.01
 
   prune_box_interval: 100
@@ -97,10 +101,10 @@ optim:
 
   # voxel DN vision
   normal_loss: True
-  use_voxel_depth: True
+  use_voxel_depth: False
   
   # origin lidar depth supervision
-  use_lidar_depth: False
+  use_lidar_depth: True
 
   # view selection
   skip_view_selection: False

@@ -45,7 +45,9 @@ def readDriveStudioInfo(path, images='images', split_train=-1, split_test=-1, **
     load_sky_mask = (cfg.mode == 'train') and os.path.exists(sky_mask_dir)
     
     # lidar depth
-    lidar_depth_dir = os.path.join(path, 'lidar_depth')
+    lidar_depth_dir = os.path.join(path, cfg.data.get('train_lidar_depth_dir', 'lidar_depth'))
+    if cfg.mode == 'train' and cfg.data.get('train_lidar_depth_dir') and not os.path.isdir(lidar_depth_dir):
+        raise FileNotFoundError(f'Missing training depth directory: {lidar_depth_dir}')
     load_lidar_depth = (cfg.mode == 'train') and os.path.exists(lidar_depth_dir)
 
     # zyk

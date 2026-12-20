@@ -2,12 +2,14 @@
 # Generate guidance with script/kitti/generate_guidance.py before training.
 parent_cfg: configs/experiments_waymo/waymo_val_026.yaml
 task: kitti_mot_exp
-exp_name: kitti_mot_0006_nvs75
+exp_name: kitti_mot_0006_nvs75_native
 source_path: ./data/kitti_mot/processed/0006
 
 data:
+  vggt_predictions: predictions_nvs75.npz
   type: DriveStudio
   dataset: kitti
+  max_image_width: 1242
   selected_frames: [5, 260]
   cameras: [0, 1] # KITTI image_02 / image_03
   split_setting: nvs-75 # nvs-50 / nvs-25 use the same held-out frames.
@@ -33,6 +35,18 @@ data:
       # MoGe requirements pin utils3d to 3fab839f; isolated from playground.
       dependencies: ./output/kitti_preprocess_dependencies
 
+train:
+  checkpoint_iterations: [10000, 20000, 30000]
+  save_iterations: [30000]
+
+optim:
+  street_gaussian_loss: false
+  hard_depth_end: 24000
+  normal_loss: true
+  lambda_depth_lidar: 0.1
+
 render:
+  save_video: false
+  save_image: true
   fps: 10
   concat_cameras: [0, 1]

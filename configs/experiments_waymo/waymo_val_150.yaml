@@ -1,8 +1,9 @@
 task: waymo_exp
 source_path: ./data/waymo/validation/150
-exp_name: waymo_val_150
+exp_name: waymo_val_150_native
 
 data:
+  vggt_predictions: predictions_train.npz
   split_train: -1
   split_test: 4
   type: Waymo
@@ -34,9 +35,11 @@ train:
   checkpoint_iterations: [30000]
 
 optim:
+  street_gaussian_loss: true
+  lidar_depth_sampling: native
   hard_depth_start: 0
-  hard_depth_end: 24000
-  normal_loss: true
+  hard_depth_end: 0
+  normal_loss: false
   use_voxel_depth: false
   use_lidar_depth: true
   skip_view_selection: false

@@ -153,7 +153,7 @@ WARNED = False
 def loadCam(cam_info: CameraInfo, resolution_scale, scale=1.0):
     orig_w = cam_info.width
     orig_h = cam_info.height
-    scale = min(scale, 960 / orig_w)
+    scale = min(scale, cfg.data.max_image_width / orig_w)
     scale = scale / resolution_scale
     resolution = (int(orig_w * scale), int(orig_h * scale))
 

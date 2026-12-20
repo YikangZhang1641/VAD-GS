@@ -196,6 +196,7 @@ def training():
     optim_args = cfg.optim
     data_args = cfg.data
     lidar_depth_sampling = optim_args.lidar_depth_sampling
+    street_gaussian_loss = optim_args.street_gaussian_loss
     if lidar_depth_sampling not in ('native', 'resized'):
         raise ValueError(f'Unknown LiDAR depth sampling: {lidar_depth_sampling}')
 
@@ -270,7 +271,7 @@ def training():
     train_stack_length = len(scene.getTrainCameras())
     view_stack_iter = start_iter // train_stack_length
 
-    propagation_progress = optim_args.get('propagation_progress', [0.1, 0.2, 0.4, 0.8])
+    propagation_progress = optim_args.get('propagation_progress', [0.05, 0.15, 0.30, 0.45])
     opacity_reset_until_iter = optim_args.get('opacity_reset_until_iter', optim_args.densify_until_iter)
     opacity_reset_iters = list(range(optim_args.opacity_reset_interval,
                                     opacity_reset_until_iter, optim_args.opacity_reset_interval))
@@ -963,7 +964,11 @@ def training():
             render_pkg_obj = gaussians_renderer.render_object(viewpoint_cam, gaussians, parse_camera_again=False)
             image_obj, acc_obj = render_pkg_obj["rgb"], render_pkg_obj['acc']
             acc_obj = torch.clamp(acc_obj, min=1e-6, max=1.-1e-6)
-            obj_acc_loss = torch.where(torch.any(dynamic_mask != 255, axis=0), # obj_bound, 
+            if street_gaussian_loss:
+                obj_bound = viewpoint_cam.guidance['obj_bound'].to(acc_obj.device, non_blocking=True)
+            else:
+                obj_bound = torch.any(dynamic_mask != 255, dim=0)
+            obj_acc_loss = torch.where(obj_bound,
                 -(acc_obj * torch.log(acc_obj) +  (1. - acc_obj) * torch.log(1. - acc_obj)), 
                 -torch.log(1. - acc_obj)).mean()
             scalar_dict['obj_acc_loss'] = obj_acc_loss.item()
@@ -973,9 +978,6 @@ def training():
         if optim_args.lambda_depth_lidar > 0: 
             depth_render = soft_render_pkg['depth']
             depth_acc = soft_render_pkg['acc']
-            # 先筛选可信像素，再归一化；低 acc 不参与监督，分母保留梯度。
-            depth_valid_mask = (loss_mask & torch.isfinite(depth_render) & (depth_render > 0.)
-                                & torch.isfinite(depth_acc) & (depth_acc > 0.8))
             if optim_args.use_lidar_depth and lidar_depth is not None:           
                 if lidar_depth_sampling == 'native':
                     lidar_uv = viewpoint_cam.guidance['lidar_uv'].to(image.device, non_blocking=True)
@@ -993,10 +995,15 @@ def training():
                     sampled_acc = depth_acc[lidar_roi]
                     sampled_lidar = lidar_depth[lidar_roi]
                     lidar_point_count = int(lidar_hits.sum().item())
-                valid_render = (torch.isfinite(sampled_depth) & (sampled_depth > 0.)
-                                & torch.isfinite(sampled_acc) & (sampled_acc > 1e-6))
-                depth_mask = valid_render & (sampled_acc > 0.8)
-                expected_depth = sampled_depth[depth_mask] / sampled_acc[depth_mask]
+                valid_render = torch.isfinite(sampled_depth) & torch.isfinite(sampled_acc)
+                if street_gaussian_loss:
+                    depth_mask = valid_render
+                    denominator = sampled_acc + 1e-10
+                else:
+                    valid_render &= (sampled_depth > 0.) & (sampled_acc > 1e-6)
+                    depth_mask = valid_render & (sampled_acc > 0.8)
+                    denominator = sampled_acc
+                expected_depth = sampled_depth[depth_mask] / denominator[depth_mask]
                 depth_error = torch.abs(expected_depth - sampled_lidar[depth_mask])
                 if depth_error.numel() >= 2:
                     depth_error, _ = torch.topk(depth_error, int(0.95 * depth_error.size(0)), largest=False)
@@ -1016,7 +1023,7 @@ def training():
                         group_counts = []
                         for group in acc_groups:
                             selected = group & valid_render
-                            error = (sampled_depth[selected] / sampled_acc[selected]
+                            error = (sampled_depth[selected] / denominator[selected]
                                      - sampled_lidar[selected]).abs()
                             group_mae.append(error.mean().item() if error.numel() else None)
                             group_counts.append(error.numel())
@@ -1032,7 +1039,7 @@ def training():
                             lidar_points_in_loss_mask=sampled_lidar.numel(),
                             excluded_by_mask_or_bounds=lidar_point_count - sampled_lidar.numel(),
                             excluded_by_invalid_render=int((~valid_render).sum().item()),
-                            excluded_by_acc=int((valid_render & (sampled_acc <= 0.8)).sum().item()),
+                            excluded_by_acc=int((valid_render & ~depth_mask).sum().item()),
                             valid_render_points=int(valid_render.sum().item()),
                             supervised_before_trim=n_valid, supervised_after_trim=n_used,
                             acc_bins=['<=0.5', '(0.5,0.8]', '(0.8,0.95]', '>0.95'],
@@ -1047,6 +1054,8 @@ def training():
                             handle.write(json.dumps(depth_stats, allow_nan=False) + '\n')
 
             if optim_args.use_voxel_depth: # 仅background
+                depth_valid_mask = (loss_mask & torch.isfinite(depth_render) & (depth_render > 0.)
+                                    & torch.isfinite(depth_acc) & (depth_acc > 0.8))
                 depth_mask = (
                     depth_valid_mask
                     & background_mask
