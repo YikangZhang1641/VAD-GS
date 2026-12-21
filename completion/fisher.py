@@ -19,12 +19,12 @@ def _features(rows):
     # batches so there is no full size copy of the RGB stack or gradients.
     n = len(rows)
     h, w = rows[0]["ok"].shape
-    bank = rows[0]["gt"].new_empty((n, 4, h, w), dtype=torch.float32)
+    bank = rows[0]["ok"].new_empty((n, 4, h, w), dtype=torch.float32)
     dx = bank.new_tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]) / 8
     kernel = torch.stack([dx, dx.T])[:, None]
     for s in range(0, n, 8):
         part = rows[s : s + 8]
-        gray = torch.stack([r["gt"].mean(0) for r in part]).float()
+        gray = torch.stack([r["gray"] if "gray" in r else r["gt"].mean(0) for r in part]).float()
         out = bank[s : s + len(part)]
         out[:, 0] = gray
         out[:, 1:3] = F.conv2d(gray[:, None], kernel, padding=1)
@@ -125,6 +125,7 @@ def _independent(info, weights):
         gain = torch.where(shared, utility(f[:, None] + f[None]), 0.0)
         pairs[i] = 0.5 * (gain * weights[i]).sum(-1)
         pairs[i].fill_diagonal_(0)
+        del shared, gain
     # A source with no measurable pair cannot provide a reverse PM table.
     pair = pairs.cpu().numpy()
     active = np.ones(n, dtype=bool)

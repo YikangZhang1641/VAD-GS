@@ -76,12 +76,11 @@ def priors(cameras, ids, fn):
     return out
 
 
-def make(c, render, prior):
+def make(c, render, prior, ray_cache=None):
     z, noise, static, laser, scale = prior
     vox = gpu(c.guidance["bkgd_voxel"][0])
     old = gpu(render["depth"][0])
     a = gpu(render["acc"][0])
-    C = gpu(render["rgb"]).clamp(0, 1)
     I = gpu(c.original_image).clamp(0, 1)
     ref = torch.where(vox > 0, vox, z)
     ref = torch.where(laser > 0, laser, ref)
@@ -92,22 +91,27 @@ def make(c, render, prior):
     H, W = static.shape
     K = gpu(c.K)
     T = gpu(c.world_view_transform.T)
-    y, x = torch.meshgrid(
-        torch.arange(H, device="cuda"), torch.arange(W, device="cuda"), indexing="ij"
-    )
-    rays = torch.stack([x, y, torch.ones_like(x)], 0).float()
-    rays = (torch.linalg.inv(K) @ rays.reshape(3, -1)).view(3, H, W)
+    # Intrinsics are typically identical within one camera. Share only exact matches.
+    if ray_cache is not None and "K" in ray_cache and torch.equal(K, ray_cache["K"]):
+        rays = ray_cache["rays"]
+    else:
+        y, x = torch.meshgrid(
+            torch.arange(H, device="cuda"), torch.arange(W, device="cuda"), indexing="ij"
+        )
+        rays = torch.stack([x, y, torch.ones_like(x)], 0).float()
+        rays = (torch.linalg.inv(K) @ rays.reshape(3, -1)).view(3, H, W)
+        if ray_cache is not None:
+            ray_cache.update(K=K, rays=rays)
     return dict(
         camera=c,
         prior=ref,
         ok=static,
         laser=laser,
         noise=rel,
-        rgb=C,
-        gt=I,
+        gray=I.mean(0),
         depth=old,
         acc=a,
-        normal=gpu(render["normals"]),
+        normal=render["normals"],  # Copy only the current reference to CUDA.
         available=available,
         K=K,
         T=T,
@@ -147,10 +151,10 @@ def initialize(r, views):
     d0 = r["depth"]
     d1 = r["prior"]
     take = torch.zeros_like(d0)
-    gt = r["gt"].mean(0)
+    gt = r["gray"]
     for s in r["sources"]:
         other = views[s]
-        inp = torch.stack((other["gt"].mean(0), other["ok"].float()))
+        inp = torch.stack((other["gray"], other["ok"].float()))
         costs = []
         ok = r["ok"] & r["available"]
         for d in [d0, d1]:
@@ -174,7 +178,7 @@ def propagate(i, r, views, cameras, dataset, pm):
             i,
             r["sources"],
             seed,
-            r["normal"],
+            gpu(r["normal"]),
             cameras,
             dataset,
             vehicle_name=None,
@@ -196,7 +200,7 @@ def propagate(i, r, views, cameras, dataset, pm):
         )
         r["pm_normal"] = gpu(n).permute(2, 0, 1).contiguous()
     else:
-        r["pm_normal"] = torch.zeros_like(r["normal"])
+        r["pm_normal"] = torch.zeros_like(r["ray"])
         d = torch.zeros_like(r["depth"])
         k = torch.zeros_like(r["ok"])
     measured = r["ok"] & (r["laser"] > 0)
@@ -211,9 +215,6 @@ def verify(r, views, pixel=False, precision=False):
     yes = r["valid"]
     weight = torch.zeros_like(d)
     count = torch.zeros_like(d)
-    rgb = torch.zeros_like(r["gt"])
-    sq = torch.zeros_like(d)
-    dz2 = torch.zeros_like(d)
     assert not precision
     for j in r["sources"]:
         s = views[j]
@@ -221,15 +222,13 @@ def verify(r, views, pixel=False, precision=False):
         if pixel:
             # Measure at the nearest supported source pixel centre. No
             # best-of-neighbours search and no interpolation across layers.
-            pack = torch.cat([s["z"][None], s["valid"][None].float(), s["gt"], s["ray"]])
+            pack = torch.cat([s["z"][None], s["valid"][None].float(), s["ray"]])
             q = F.grid_sample(pack[None], grid, align_corners=True, mode="nearest")[0]
             sd, known = q[:2]
-            col = q[2:5]
-            X = q[5:] * sd
+            X = q[2:] * sd
         else:
-            q = sample(torch.cat([s["z"][None], s["valid"][None].float(), s["gt"]]), grid)
+            q = sample(torch.cat([s["z"][None], s["valid"][None].float()]), grid)
             sd, known = q[:2]
-            col = q[2:]
             X = U * (sd / z.clamp_min(1.0e-6))
         compare = yes & ok & (known > 0.999) & (sd > 0) & (z <= sd * 1.01)
         back = (T[:3, :3].T @ (X - T[:3, 3, None, None]).flatten(1)).view_as(U)
@@ -239,26 +238,8 @@ def verify(r, views, pixel=False, precision=False):
         agree = compare & (repro.square().sum(0) < 4.0) & (diff.abs() < 0.01)
         count += compare
         weight += agree
-        rgb += torch.where(agree[None], col, 0.0)
-        sq += torch.where(agree, col.square().sum(0), 0.0)
-        dz2 += torch.where(agree, diff.square(), 0.0)
     valid = yes & (weight >= 2) & (2 * weight >= count)
-    n = weight.clamp_min(1.0)
-    fitted = rgb / n
-    var = (sq / n - fitted.square().sum(0)).clamp_min(0.0) / (weight - 1.0).clamp_min(1.0)
-    confidence = weight / (count + 1.0)
-    # No source colours for a bare laser return. It remains a PM seed and
-    # an ordinary loss, never evaluate it using its own reference colour.
-    return dict(
-        other=fitted,
-        var=var,
-        d=d,
-        nu2=0.01**2 + dz2 / n,
-        valid=valid,
-        conf=confidence,
-        agree=weight,
-        views=count,
-    )
+    return dict(valid=valid, agree=weight, views=count)
 
 
 def labels(mask, tags):

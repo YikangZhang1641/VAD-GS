@@ -99,7 +99,7 @@ def evaluate(t, r, views, vehicle):
     hold = carry | (fresh & ~active & (h > 0))
     r["carry"] = torch.where(hold, torch.where(fresh, z, h), 0.0)
     r["z"] = torch.where(fresh & r["direct"], z, r["z"])
-    r.update(verified=fresh, score=score, claim=(score - 1.0).clamp_min(0))
+    r["verified"] = fresh
     keep = active
     lab, z = r["label"], r["z"]
     local = torch.zeros_like(keep)

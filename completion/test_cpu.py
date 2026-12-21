@@ -132,10 +132,10 @@ class Checks(unittest.TestCase):
         views[2]["valid"].zero_()
         self.assertFalse(match.verify(views[0], views, pixel=True)["valid"].any())
         rows = torch.zeros(1, 22)
+        rows[:, 4] = 2.0
         r = dict(
             selected=torch.tensor([[True]]),
             ok=torch.tensor([[True]]),
-            claim=torch.ones(1, 1),
             z=torch.ones(1, 1),
             label=torch.ones(1, 1),
         )
@@ -144,6 +144,35 @@ class Checks(unittest.TestCase):
         )
         self.assertFalse(keep.any())
         self.assertFalse(r["eligible_h"].any())
+
+    def test_plan_releases_images_after_packing(self):
+        # Include a zero-row view and a cropped view with a non-contiguous camera ID.
+        from unittest.mock import patch
+
+        one = torch.ones(1, 2)
+        rgb = torch.tensor([[[0.3, 0.4]], [[0.2, 0.5]], [[0.6, 0.9]]])
+        r = dict(
+            camera=NS(image_width=2, original_image=rgb),
+            selected=one.bool(), local=one.bool(), need=one * 4,
+            z=one, label=one, carry=one * 0, ray=torch.stack([one * 0.05, one * 0, one]),
+            K=torch.eye(3), T=torch.eye(4), invT=torch.eye(4),
+            pm_normal=torch.stack([one * 0, one * 0, one]),
+        )
+        views = {3: r, 5: dict(r, selected=~one.bool()), 17: dict(r, gt=rgb, x0=0, y0=0)}
+        expected = torch.cat([write.rows_of(i, dict(v, gt=rgb)) for i, v in views.items()])
+        cloud = NS(model_name="background", _xyz=torch.zeros(1, 3))
+        ctx = NS(clouds={"background": cloud}, log=lambda *args, **kw: None)
+        indices, _ = coverage.select(expected, views, cloud, ctx)
+        fake = NS(distCUDA2=lambda xyz: torch.ones(len(xyz)))
+        with patch.dict("sys.modules", {"simple_knn._C": fake}):
+            _, rows, _ = write.plan(ctx, "background", views)
+        self.assertTrue(torch.equal(expected[indices], rows))
+        history = {}
+        state.remember(history, views, -1)
+        self.assertEqual(set(history), {(3, -1), (17, -1)})
+        for v in views.values():
+            self.assertNotIn("need", v)
+            self.assertNotIn("pm_normal", v)
 
     def test_fisher(self):
         h, w = 32, 42

@@ -959,9 +959,10 @@ def training():
 
         soft_render_pkg = gaussians_renderer.render(viewpoint_cam, gaussians)
         # 缓存下一轮需要的图像，CPU 存储且不保留训练计算图或逐高斯数据。
+        fields = ('depth', 'normals', 'acc') if completion_view_selection == 'coverage' else ('rgb', 'depth', 'normals', 'acc')
         next_render_cache[randidx] = {
             key: soft_render_pkg[key].detach().to('cpu', copy=True)
-            for key in ('rgb', 'depth', 'normals', 'acc')}
+            for key in fields}
         # 仅在独立缓存中归一化深度，供下一轮的检测、传播和深度误差比较使用。
         next_render_cache[randidx]['depth'] /= next_render_cache[randidx]['acc'].clamp_min(1e-6)
         next_render_cache_iterations[randidx] = iteration
