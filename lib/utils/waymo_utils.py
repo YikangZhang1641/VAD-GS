@@ -614,9 +614,11 @@ def generate_dataparser_outputs(
     #     x = x.astype(np.uint8) * 255
     #     cv2.imwrite(f'obj_bounds/{i}.png', x)
     
+    coverage = cfg.optim.get('completion_view_selection') == 'coverage'
+    use_sfm = not coverage or cfg.data.get('use_colmap', True)
     # run colmap
     colmap_basedir = os.path.join(f'{cfg.model_path}/colmap')
-    if not os.path.exists(os.path.join(colmap_basedir, 'triangulated/sparse/model')):
+    if use_sfm and not os.path.exists(os.path.join(colmap_basedir, 'triangulated/sparse/model')):
         from script.waymo.colmap_waymo_full import run_colmap_waymo
         run_colmap_waymo(result)
     
@@ -642,18 +644,23 @@ def generate_dataparser_outputs(
             points_view_dict[f'obj_{track_id:03d}'] = []
 
 
-        print('initialize from sfm pointcloud')
-        points_colmap_path = os.path.join(colmap_basedir, 'triangulated/sparse/model/points3D.bin')
-        points_colmap_xyz, points_colmap_rgb, points_colmap_error, points_colmap_tracks = read_points3D_binary(points_colmap_path)
-        points_colmap_rgb = points_colmap_rgb / 255.
-        colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
+        if use_sfm:
+            print('initialize from sfm pointcloud')
+            points_colmap_path = os.path.join(colmap_basedir, 'triangulated/sparse/model/points3D.bin')
+            points_colmap_xyz, points_colmap_rgb, points_colmap_error, points_colmap_tracks = read_points3D_binary(points_colmap_path)
+            points_colmap_rgb = points_colmap_rgb / 255.
+            colmap_images = read_extrinsics_binary(points_colmap_path.replace("points3D", "images"))
 
-        observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
-        _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
-        points_colmap_xyz = points_colmap_xyz[_mask]
-        points_colmap_rgb = points_colmap_rgb[_mask]
-        points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
-
+            observation_count = np.array([len({int(t[0]) for t in track}) for track in points_colmap_tracks])
+            _mask = (points_colmap_error[:, 0] < 0.6) & (observation_count >= 3)
+            points_colmap_xyz = points_colmap_xyz[_mask]
+            points_colmap_rgb = points_colmap_rgb[_mask]
+            points_colmap_tracks = [arr for arr, mask in zip(points_colmap_tracks, _mask) if mask]
+        else:
+            points_colmap_xyz = np.empty((0, 3))
+            points_colmap_rgb = np.empty((0, 3))
+            points_colmap_tracks = []
+            colmap_images = {}
 
         print('initialize from lidar pointcloud')
         pointcloud_path = os.path.join(datadir, 'pointcloud.npz')
@@ -680,6 +687,9 @@ def generate_dataparser_outputs(
             cams_frame = [cams[idx] for idx in idxs]
             image_filenames_frame = [image_filenames[idx] for idx in idxs]
             
+            if coverage and i not in train_frames:
+                # The evaluation depth remains on disk, but never seeds the model.
+                continue
             raw_3d = pts3d_dict[frame]
             raw_2d = pts2d_dict[frame]
 
@@ -693,6 +703,13 @@ def generate_dataparser_outputs(
             mask = np.array([c in cameras for c in points_camera_all]).astype(np.bool_)
             
             # get filtered LiDAR pointcloud position and color        
+            if coverage:
+                from completion.native import camera_pixels
+                if len(cameras) != 1:
+                    raise ValueError('Coverage initialization currently expects a single Waymo camera')
+                height, width = cv2.imread(image_filenames_frame[0]).shape[:2]
+                uv, mask = camera_pixels(raw_2d, cameras[0], (width, height))
+                uv = uv[mask]
             points_xyz_vehicle = raw_3d[mask] # raw_3d.repeat(2,0)[mask]
 
             # transfrom LiDAR pointcloud from vehicle frame to world frame
@@ -734,36 +751,22 @@ def generate_dataparser_outputs(
                 # points_xyz_cam = points_xyz @ w2c.T
                 normals_world_all.append(normals_world)
 
-                view_pos_world = np.concatenate([points_xyz_world[:,:3], np.ones_like(points_xyz_world[:,:1])], axis=-1)
-                view_pos_cam = view_pos_world @ np.linalg.inv(c2w).T
+                if coverage:
+                    mask = np.ones(len(uv), dtype=bool)
+                    mask_projw, mask_projh = uv.T
+                else:
+                    view_pos_world = np.concatenate([points_xyz_world[:,:3], np.ones_like(points_xyz_world[:,:1])], axis=-1)
+                    view_pos_cam = view_pos_world @ np.linalg.inv(c2w).T
+                    tmp = view_pos_cam[:,:3] @ ixt.T
+                    us = (tmp[:,0] / tmp[:,2]).astype(np.int16)
+                    vs = (tmp[:,1] / tmp[:,2]).astype(np.int16)
+                    mask = np.logical_and(us >= 0, us < image.shape[1])
+                    mask = np.logical_and(mask, vs >= 0)
+                    mask = np.logical_and(mask, vs < image.shape[0])
+                    mask = np.logical_and(mask, tmp[:, 2] > 0)
+                    mask_projw = us[mask]
+                    mask_projh = vs[mask]
 
-                tmp = view_pos_cam[:,:3] @ ixt.T
-                us = (tmp[:,0] / tmp[:,2]).astype(np.int16)
-                vs = (tmp[:,1] / tmp[:,2]).astype(np.int16)
-
-                mask = np.logical_and(us >= 0, us < image.shape[1])
-                mask = np.logical_and(mask, vs >= 0)
-                mask = np.logical_and(mask, vs < image.shape[0])
-                mask = np.logical_and(mask, tmp[:, 2] > 0)
-
-                # image2 = np.array(image)
-                # image2[vs[mask], us[mask], 0] = 1
-                # image2[vs[mask], us[mask], 1] = 0
-                # image2[vs[mask], us[mask], 2] = 0
-                # plt.imshow(image2)
-                mask_projw = us[mask]
-                mask_projh = vs[mask]
-
-
-                # mask_projw = points_projw[mask_cam]
-                # mask_projh = points_projh[mask_cam]
-                
-                # image2 = np.array(image)
-                # image2[mask_projh, mask_projw] = 0
-                # image2[mask_projh, mask_projw, 0] = 1
-                # plt.imshow(image2)
-
-                # 每个lidar point对绑定图像取色
                 mask_rgb = image[mask_projh, mask_projw]
                 mask_normal = normals_world[mask_projh, mask_projw]
 
