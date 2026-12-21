@@ -6,7 +6,8 @@ from typing import Callable, Mapping, Protocol
 import numpy as np
 import torch
 
-from _vadgs import active
+from _vadgs import active, REVISION
+from .build import VAD_COMMIT
 from _vadgs.lib.models.gaussian_model import GaussianModel
 from _vadgs.lib.models.gaussian_model_actor import GaussianModelActor
 from _vadgs.lib.utils.sh_utils import SH2RGB
@@ -113,6 +114,15 @@ class Completion:
         self.length = len(adapter.train_ids)
         self.stack = start_iter // self.length
         self.stacks = active.schedule(cfg.train, cfg.optim, cfg.data, self.length)
+        if REVISION != VAD_COMMIT:
+            raise ValueError(f"Rebuild the plugin with VAD-GS {VAD_COMMIT} in a fresh work directory")
+        train_views = [adapter.views[i] for i in adapter.train_ids]
+        active.validate_prior(self.stacks, cfg.optim, cfg.data, adapter.dataset,
+                              adapter.train_ids, train_views)
+        for cam in train_views:
+            rays = cam.guidance.get("lidar_ray_mask")
+            if rays is None or not rays.any():
+                raise ValueError(f"No valid native LiDAR rays for {cam.image_name}")
         self.selection = cfg.optim.get("completion_view_selection", "fisher")
         if self.selection not in ("fisher", "heuristic"):
             raise ValueError(f"Unknown completion_view_selection: {self.selection}")

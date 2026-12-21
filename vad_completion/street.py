@@ -9,6 +9,7 @@ import yaml
 
 import _vadgs
 from _vadgs import visibility
+from _vadgs.rays import native_rays
 from _vadgs.lib.config import cfg as vad
 from _vadgs.lib.datasets.waymo_full_readers import readWaymoFullInfo
 from _vadgs.lib.models.mvs import get_actor_pose_world
@@ -60,7 +61,7 @@ def configure(cfg):
     for name in ("propagation_progress", "completion_view_selection", "skip_view_selection", "normal_loss"):
         private.optim[name] = cfg.optim.get(name, options[name])
     private.render.render_normal = True
-    private.data.vggt_predictions = cfg.data.get("vggt_predictions", "predictions.npz")
+    private.data.vggt_predictions = cfg.data.get("vggt_predictions", "predictions_train.npz")
     private.data.load_pcd_from = False
     private.model_path = str(Path(cfg.model_path) / "vad_visibility")
     vars(vad).update(private)
@@ -91,6 +92,9 @@ def read_views(scene):
         if src.uid in ids:
             extras = {k: v for k, v in src.guidance.items() if k not in target.guidance}
             target.guidance.update(loadguidance(extras, (target.image_width, target.image_height)))
+            target.guidance.update(native_rays(
+                src, target.K.detach().cpu().numpy(), (target.image_width, target.image_height),
+                target.image_width / src.width))
             required = {"sky_mask", "dynamic_mask", "seg_bkgd", "mono_depth", "mono_normal"}
             missing = required.difference(target.guidance)
             if missing:
