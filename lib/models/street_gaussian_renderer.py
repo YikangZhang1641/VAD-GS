@@ -238,6 +238,14 @@ class StreetGaussianRenderer():
             feature_dims.append(semantics.shape[-1])
             features.append(semantics)
         
+        if getattr(self, 'measure_coverage', False):
+            # The local rasterizer consumes the last channel as camera-space Z.
+            transform = viewpoint_camera.world_view_transform
+            z = means3D @ transform[:3, 2] + transform[3, 2]
+            features.append(z[:, None])
+            feature_dims.append(1)
+            feature_names.append('depth_moment')
+
         if len(features) > 0:
             features = torch.cat(features, dim=-1)
         else:

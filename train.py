@@ -1,6 +1,12 @@
 import os
 import json
 import torch
+from lib.config import cfg
+
+if cfg.optim.get('completion_view_selection') == 'coverage':
+    from completion import activate_kernels
+    activate_kernels()
+
 import patchmatch_cuda
 
 from random import randint
@@ -13,7 +19,6 @@ from lib.utils.camera_utils import Camera
 from lib.utils.cfg_utils import save_cfg
 from lib.models.scene import Scene
 from lib.datasets.dataset import Dataset
-from lib.config import cfg
 from lib.models.mvs import depth_propagation, check_geometric_consistency, read_propagted_depth, depth_propagation_old
 from tqdm import tqdm
 from argparse import ArgumentParser, Namespace
@@ -214,6 +219,7 @@ def training():
     cams_per_frame = len(data_args.get("cameras", [0, 1, 2]))
 
     gaussians.training_setup()
+    ckpt_path = None
     try:
         if cfg.loaded_iter == -1:
             loaded_iter = max((int(name[10:-4]) for name in os.listdir(cfg.trained_model_dir)
@@ -225,8 +231,9 @@ def training():
         start_iter = state_dict['iter']
         print(f'Loading model from {ckpt_path}')
         gaussians.load_state_dict(state_dict)
-    except:
-        pass
+    except Exception:
+        if optim_args.get('completion_view_selection') == 'coverage' and (ckpt_path is None or loaded_iter >= 0):
+            raise
 
     print(f'Starting from {start_iter}')
     save_cfg(cfg, cfg.model_path, epoch=start_iter)
@@ -329,7 +336,17 @@ def training():
     completion_pending = {}
     fisher_feature_cache = {}
     completion_view_selection = optim_args.get('completion_view_selection', 'fisher')
-    if completion_view_selection not in ('fisher', 'heuristic'):
+    coverage = None
+    if completion_view_selection == 'coverage':
+        from completion.pipeline import Completion
+        coverage = Completion(cfg, gaussians, gaussians_renderer, l1)
+        if 1 < start_iter <= training_args.iterations:
+            coverage.restore(state_dict.get('coverage'))
+            view_stack_iter = (start_iter - 2) // train_stack_length + 1
+            next_render_cache = coverage.partial_cache
+            viewpoint_stack = coverage.remaining
+            del coverage.partial_cache, coverage.remaining, state_dict
+    elif completion_view_selection not in ('fisher', 'heuristic'):
         raise ValueError(f'Unknown completion_view_selection: {completion_view_selection}')
     for iteration in range(start_iter, training_args.iterations + 1):
 
@@ -351,10 +368,13 @@ def training():
             for model_name in ['background'] + gaussians.obj_list:
                 getattr(gaussians, model_name)._completion_occupancy = None
             viewpoint_stack = scene.getTrainCameras().copy()
+            if coverage is not None:
+                coverage.shuffle(viewpoint_stack)
             view_stack_iter += 1
         # only for debug. 后续关闭
         # viewpoint_cam = viewpoint_full_stack[21]
-        viewpoint_cam: Camera = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
+        index = randint(0, len(viewpoint_stack) - 1)
+        viewpoint_cam: Camera = viewpoint_stack.pop() if coverage is not None else viewpoint_stack.pop(index)
         randidx = viewpoint_cam.id
 
         gt_image = viewpoint_cam.original_image
@@ -410,7 +430,10 @@ def training():
         pending_background_uv = [target['uv'] for target in completion_pending.get((current_view, 'background'), {}).values()
                                  if target['awaiting_verification']
                                  and render_cache_iterations.get(current_view, -1) >= target['iteration'] + train_stack_length]
-        if (not verification_only or pending_background_uv) and randidx in render_cache:
+        if coverage is not None:
+            if not verification_only and len(viewpoint_stack) == train_stack_length - 1:
+                coverage.run(iteration, render_cache, dataset)
+        elif (not verification_only or pending_background_uv) and randidx in render_cache:
             completion_points_before = {
                 name: getattr(gaussians, name)._xyz.shape[0]
                 for name in ['background'] + gaussians.obj_list}
@@ -1193,7 +1216,11 @@ def training():
                 state_dict = gaussians.save_state_dict(is_final=(iteration == training_args.iterations))
                 state_dict['iter'] = iteration
                 ckpt_path = os.path.join(cfg.trained_model_dir, f'iteration_{iteration}.pth')
+                if coverage is not None and iteration < training_args.iterations:
+                    state_dict['coverage'] = coverage.snapshot(viewpoint_stack, next_render_cache)
                 torch.save(state_dict, ckpt_path)
+                if coverage is not None:
+                    continue  # The standard checkpoint is sufficient for render.py.
 
                 ######################
                 # viewpoint_camera = viewpoint_full_stack[60]

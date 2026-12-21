@@ -1,0 +1,89 @@
+task: waymo
+source_path: ./data/waymo/scene
+exp_name: coverage
+
+data:
+  vggt_predictions: predictions_train.npz
+  max_image_width: 960
+  split_train: -1
+  split_test: 5
+  type: Waymo
+  white_background: true
+  selected_frames: [0, 39]  # Example inclusive range. Set for your sequence.
+  cameras: [0]
+  use_tracker: false
+  sam_id_map: []  # SAM instance ID to Waymo track ID
+  extent: 20
+  use_colmap: false
+
+model:
+  gaussian:
+    sh_degree: 1
+    fourier_dim: 5
+    fourier_scale: 1.
+  nsg:
+    include_bkgd: true
+    include_obj: true
+    include_sky: false
+    opt_track: true
+
+train:
+  iterations: 30000
+  save_iterations: [30000]
+  test_iterations: [7000, 30000]
+  checkpoint_iterations: [30000]
+
+optim:
+  street_gaussian_loss: true
+  lidar_depth_sampling: native
+  hard_depth_start: 0
+  hard_depth_end: 0
+  normal_loss: false
+  use_voxel_depth: false
+  use_lidar_depth: true
+  skip_view_selection: false
+  completion_view_selection: coverage
+  propagation_progress: [0.05, 0.15, 0.30, 0.45]
+
+  propagated_iteration_begin: 1000
+  propagated_iteration_end: 10000
+  propagation_interval: 29  # Legacy; current train.py schedules by propagation_progress.
+  prune_box_interval: 100
+  densification_interval: 100
+  densify_from_iter: 500
+  densify_grad_threshold: 0.0002
+  densify_until_iter: 15000
+  feature_lr: 0.0025
+  max_screen_size: 20
+  min_opacity: 0.005
+  opacity_lr: 0.05
+  opacity_reset_interval: 3000
+  percent_big_ws: 0.1
+  percent_dense: 0.01
+  position_lr_delay_mult: 0.01
+  position_lr_final: 1.6e-06
+  position_lr_init: 0.00016
+  position_lr_max_steps: 30000
+  rotation_lr: 0.001
+  scaling_lr: 0.005
+  semantic_lr: 0.01
+
+  lambda_dssim: 0.2
+  lambda_mask: 0.1
+  lambda_reg: 0.1
+  lambda_depth_lidar: 0.01
+  lambda_l1: 3.
+
+  track_position_lr_delay_mult: 0.01
+  track_position_lr_init: 0.005
+  track_position_lr_final: 5.0e-5
+  track_position_max_steps: 30000
+
+  track_rotation_lr_delay_mult: 0.01
+  track_rotation_lr_init: 0.001
+  track_rotation_lr_final: 1.0e-5
+  track_rotation_max_steps: 30000
+
+render:
+  fps: 30
+  render_normal: True

@@ -474,7 +474,7 @@ def get_actor_pose_world(actor_pose, track_id, camera):
     return obj_pose_world
 
 
-def depth_propagation(current_view, src_idxs, rendered_depth, rendered_normals, viewpoint_stack, dataset, vehicle_name=None, patch_size=20, actor_pose=None):
+def depth_propagation(current_view, src_idxs, rendered_depth, rendered_normals, viewpoint_stack, dataset, vehicle_name=None, patch_size=20, actor_pose=None, reference_labels=None):
     viewpoint_cam = viewpoint_stack[current_view]
     if vehicle_name is not None and actor_pose is None:
         raise ValueError('actor_pose is required for actor depth propagation')
@@ -554,6 +554,9 @@ def depth_propagation(current_view, src_idxs, rendered_depth, rendered_normals, 
     if len(image_tensors) < 2:
         return None, None, None
     
+    if reference_labels is not None:
+        from completion.match import labels
+        mask_tensors[0] = labels(mask_tensors[0], reference_labels)
     try:
         plane_out, cost_out = patchmatch_cuda.run_propagation(
             image_tensors,
