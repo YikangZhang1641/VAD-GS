@@ -102,7 +102,6 @@ def _view(c, render, T, half, bounds, h, w):
         invK=invK,
         ray=ray,
         gt=gt,
-        rgb=crop(render["rgb"]).clamp(0, 1),
         depth=depth,
         acc=acc,
         normal=crop(render["normals"]),
@@ -209,14 +208,12 @@ def _verify(r, views):
     raw = r["valid_raw"]
     z = torch.where(raw, r["z_raw"], 0.0)
     count, agree = torch.zeros_like(z), torch.zeros_like(z)
-    rgb, rgb2 = torch.zeros_like(r["gt"]), torch.zeros_like(z)
-    dz2 = torch.zeros_like(z)
     for j in r["sources"]:
         s = views[j]
         grid, inside, X, d, T = _project(r, s, z)
         src_depth = torch.where(s["valid_raw"], s["z_raw"], 0.0)
-        sample = _sample(torch.cat((src_depth[None], s["valid_raw"][None].float(), s["gt"])), grid)
-        sd, known, color = sample[0], sample[1], sample[2:]
+        sample = _sample(torch.cat((src_depth[None], s["valid_raw"][None].float())), grid)
+        sd, known = sample[0], sample[1]
         cross = torch.linalg.cross(X, d, dim=0)
         parallax = cross.square().sum(0) >= 1e-6 * X.square().sum(0) * d.square().sum(0)
         compare = raw & inside & parallax & (known > 0.999) & (sd > 0) & (X[2] <= 1.01 * sd)
@@ -228,23 +225,8 @@ def _verify(r, views):
         yes = compare & (repro.square().sum(0) < 4) & (diff.abs() < 0.01)
         count += compare
         agree += yes
-        rgb += torch.where(yes[None], color, 0.0)
-        rgb2 += torch.where(yes, color.square().sum(0), 0.0)
-        dz2 += torch.where(yes, diff.square(), 0.0)
     valid = raw & (agree >= 2) & (2 * agree >= count)
-    n = agree.clamp_min(1.0)
-    other = rgb / n
-    var = (rgb2 / n - other.square().sum(0)).clamp_min(0.0) / (agree - 1).clamp_min(1.0)
-    r.update(
-        z=torch.where(valid, z, 0.0),
-        valid=valid,
-        agree=agree,
-        views=count,
-        other=other,
-        var=var,
-        conf=agree / (count + 1.0),
-        nu2=0.01**2 + dz2 / n,
-    )
+    r.update(z=torch.where(valid, z, 0.0), valid=valid, agree=agree, views=count)
 
 
 @torch.no_grad()
@@ -321,7 +303,10 @@ def measure(cameras, gaussians, render_cache, log=None, *, noise, history):
             _propagate(r, views, patchmatch_cuda.run_propagation)
         for r in views.values():
             _verify(r, views)
-            del r["_gray"], r["_face"]
+            # Only raw depth, cameras and validity are read by subsequent support votes.
+            for key in ("_gray", "_face", "score", "claim", "dense", "prior", "seed",
+                        "normal", "near", "far", "depth", "acc", "pcost", "uv", "agree", "views"):
+                r.pop(key, None)
         if log:
             keys = ("mask", "ok", "valid_raw", "valid")
             counts = torch.stack(

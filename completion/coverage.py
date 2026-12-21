@@ -53,11 +53,15 @@ def cells(x):
     return (ijk[:, 0] * span[1] + ijk[:, 1]) * span[2] + ijk[:, 2]
 
 
-def select(rows, views, m, t):
+def select(rows, views, m, t, sizes=None):
     # Weight a measurement by the remaining supply above the acceptance threshold.
-    excess = torch.cat([r["claim"][r["selected"]] for r in views.values()])
+    if sizes is None:
+        sizes = [int(r["selected"].sum()) for r in views.values()]
+    # Column 4 stores G / 0.01 for exactly these observations.
+    excess = (rows[:, 4] - 1.0).clamp_min_(0.0)
     keys = cells(rows[:, 5:8])
     _, g = torch.unique(keys, sorted=True, return_inverse=True)
+    del keys
     n = int(g.max()) + 1
     ids = torch.arange(len(rows), device=g.device)
     # Use the measured point nearest the weighted centroid, preserving colour and normal.
@@ -71,16 +75,18 @@ def select(rows, views, m, t):
         0, g, torch.where(sq == least[g], ids, -1), "amax"
     )
     assert (winner >= 0).all()
+    del x, w, den, centre, sq, least, ids
     # Repeat observations register the same physical cell but may link to
     # different neighbours. A local edge requires an actual 3x3 observation,
     # same region, same layer. Isolated cells follow the global voxel route.
     mass = excess.new_zeros(n).index_add_(0, g, excess)
+    del excess
     start = 0
     pairs = []
     for r in views.values():
         y, x = torch.where(r["selected"])
         length = len(y)
-        lut = g.new_full(r["ok"].shape, -1)
+        lut = g.new_full(r["selected"].shape, -1)
         lut[y, x] = g[start : start + length]
         start += length
         z, lab = r["z"], r["label"]
@@ -98,7 +104,10 @@ def select(rows, views, m, t):
             l, h = u[k], v[k]
             pairs.append(torch.minimum(l, h) * n + torch.maximum(l, h))
     assert start == len(g)
-    edges = torch.unique(torch.cat(pairs))
+    joined = torch.cat(pairs)
+    del pairs
+    edges = torch.unique(joined)
+    del joined
     p, q = edges // n, edges % n
     chosen, h = cover(mass, torch.cat((p, q)), torch.cat((q, p)))
     reduction = float(h[:, 0].sum() / mass.sum())
@@ -123,12 +132,12 @@ def select(rows, views, m, t):
         keep = (rows[winner[chosen], 12] > 0) | multi[chosen] | linked[chosen]
     else:
         keep = None
+    del mass, edges, p, q
     eligible = torch.ones_like(chosen)
     if keep is not None:
         eligible[chosen] = keep
     offset = 0
-    for r in views.values():
-        size = int(r["selected"].sum())
+    for r, size in zip(views.values(), sizes):
         r["eligible_h"] = eligible[g[offset : offset + size]]
         offset += size
     return winner[chosen], keep

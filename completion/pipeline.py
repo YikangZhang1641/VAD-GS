@@ -87,17 +87,25 @@ class Completion:
         static = {i: match.camera_for_static(self.views[i]) for i in ids}
         if self.priors is None:
             self.priors = match.priors(static, ids, self.prior_path)
-        views = {i: match.make(static[i], cache[i], self.priors[i]) for i in ids}
-        for i, r in views.items():
-            r["label"] = self.views[i].guidance["seg_bkgd"][0].cuda().int()
+        rays, views = {}, {}
+        for i in ids:
+            r = views[i] = match.make(static[i], cache[i], self.priors[i], rays)
             score.background(r, self.priors[i][0])
             score.screen(r, self.history)
+            # The final claim will be computed from verified layers, not this proposal.
+            del r["claim"], r["dense"], r["voxel"], r["omega"]
         choices = fisher.select(views, self.log)
         from lib.models.mvs import depth_propagation
 
         for i, r in views.items():
+            del r["uv"], r["score"], r["invK"]
+        for i, r in views.items():
             r["sources"] = choices[i]
+            r["label"] = self.views[i].guidance["seg_bkgd"][0].cuda().int()
             match.propagate(i, r, views, static, dataset, depth_propagation)
+            del r["depth"], r["acc"], r["prior"], r["normal"], r["available"]
+        for r in views.values():
+            del r["gray"]
         self.log("background_pm", calls=sum(len(s) >= 2 for s in choices.values()))
         noise = {i: r["noise"] for i, r in views.items()}
         groups = {"background": views}
