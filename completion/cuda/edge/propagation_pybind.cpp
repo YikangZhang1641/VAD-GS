@@ -53,6 +53,8 @@ std::tuple<torch::Tensor, torch::Tensor> MyRunPropagation(
 ) {
     Propagation pro;
     int N = image_tensors.size();
+    TORCH_CHECK(N > 0 && mask_tensors.size() == N && camera_tensors.size() == N,
+                "Expected one mask and camera per PatchMatch image");
     pro.num_images = N;
 
     int H = depth_tensor.size(0);
@@ -60,14 +62,29 @@ std::tuple<torch::Tensor, torch::Tensor> MyRunPropagation(
 
     // std::cout << "enter propagation" << std::endl;
 
+    // Input textures can have different dimensions. Only the reference
+    // defines the plane, depth and cost buffers.
+    pro.cameras.resize(N);
+    for (int i = 0; i < N; ++i) {
+        pro.cameras[i] = ConvertCameraTensor(camera_tensors[i]);
+        const auto& image = image_tensors[i];
+        const auto& mask = mask_tensors[i];
+        TORCH_CHECK(image.dim() == 2 && image.size(0) == pro.cameras[i].height &&
+                    image.size(1) == pro.cameras[i].width && mask.sizes() == image.sizes() &&
+                    image.is_contiguous() && mask.is_contiguous(),
+                    "PatchMatch image/mask/calibration size mismatch at index ", i);
+    }
+    TORCH_CHECK(H == pro.cameras[0].height && W == pro.cameras[0].width,
+                "PatchMatch reference depth size mismatch");
     // Upload to cudaArray and bind texture
     for (int i = 0; i < N; ++i) {
 
         cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 0, 0, 0, cudaChannelFormatKindFloat);
-        cudaMallocArray(&pro.cuArray[i], &channelDesc, W, H);
+        const int rows = pro.cameras[i].height, cols = pro.cameras[i].width;
+        cudaMallocArray(&pro.cuArray[i], &channelDesc, cols, rows);
 
         cudaMemcpyKind copy_kind = image_tensors[i].device().is_cuda() ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-        cudaMemcpy2DToArray(pro.cuArray[i], 0, 0, image_tensors[i].data_ptr<float>(), W*sizeof(float), W*sizeof(float), H, copy_kind);
+        cudaMemcpy2DToArray(pro.cuArray[i], 0, 0, image_tensors[i].data_ptr<float>(), cols*sizeof(float), cols*sizeof(float), rows, copy_kind);
 
         // UploadTensorToCudaArray(image_tensors[i], &pro.cuArray[i]);
 
@@ -90,11 +107,6 @@ std::tuple<torch::Tensor, torch::Tensor> MyRunPropagation(
     cudaMalloc((void**)&pro.texture_objects_cuda, sizeof(cudaTextureObjects));
     cudaMemcpy(pro.texture_objects_cuda, &pro.texture_objects_host, sizeof(cudaTextureObjects), cudaMemcpyHostToDevice);
 
-    // Camera
-    pro.cameras.resize(N);
-    for (int i = 0; i < N; ++i) {
-        pro.cameras[i] = ConvertCameraTensor(camera_tensors[i]);
-    }
 
     // std::cout << pro.cameras[0].K[0] << " " << pro.cameras[0].K[2] << " " << std::endl;
 
@@ -210,5 +222,6 @@ std::tuple<torch::Tensor, torch::Tensor> MyRunPropagation(
 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.attr("per_view_sizes") = true;
     m.def("run_propagation", &MyRunPropagation, "Run PatchMatch Propagation with torch inputs");
 }

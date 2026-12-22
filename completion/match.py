@@ -92,8 +92,9 @@ def make(c, render, prior, ray_cache=None):
     K = gpu(c.K)
     T = gpu(c.world_view_transform.T)
     # Intrinsics are typically identical within one camera. Share only exact matches.
-    if ray_cache is not None and "K" in ray_cache and torch.equal(K, ray_cache["K"]):
-        rays = ray_cache["rays"]
+    key = (int(c.meta["cam"]), H, W)
+    if ray_cache is not None and key in ray_cache and torch.equal(K, ray_cache[key][0]):
+        rays = ray_cache[key][1]
     else:
         y, x = torch.meshgrid(
             torch.arange(H, device="cuda"), torch.arange(W, device="cuda"), indexing="ij"
@@ -101,7 +102,7 @@ def make(c, render, prior, ray_cache=None):
         rays = torch.stack([x, y, torch.ones_like(x)], 0).float()
         rays = (torch.linalg.inv(K) @ rays.reshape(3, -1)).view(3, H, W)
         if ray_cache is not None:
-            ray_cache.update(K=K, rays=rays)
+            ray_cache[key] = (K, rays)
     return dict(
         camera=c,
         prior=ref,
@@ -132,6 +133,8 @@ def proj(ref, source, d):
     V = (source["K"] @ U.flatten(1)).reshape(3, H, W)
     z = V[2]
     u, v = V[:2] / z.clamp_min(1.0e-6)
+    # Output pixels have reference shape, but grid units are those of the source.
+    H, W = source["ray"].shape[-2:]
     inside = (z > 0) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)
     # sine of the angle between the ray from each of the camera centres
     cr = torch.linalg.cross(U, J, dim=0)

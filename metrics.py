@@ -36,6 +36,11 @@ def evaluate(split='test'):
         cam_infos = dataset.train_cameras[1]
         
     cam_infos = list(sorted(cam_infos, key=lambda x: x.id))
+    waymo_masks = Path(dataset.source_path) / "dynamic_mask_15"
+    if cfg.data.type == "Waymo" and cfg.optim.get("completion_view_selection") == "coverage":
+        # Use the same mask family on every view. SAM preparation writes dynamic_mask.
+        if not all((waymo_masks / f"{v.image_name}.png").is_file() for v in cam_infos):
+            waymo_masks = Path(dataset.source_path) / "dynamic_mask"
     
     full_dict = {}
     per_view_dict = {}
@@ -67,7 +72,7 @@ def evaluate(split='test'):
             render_path = test_dir / method / f'{image_name}_rgb.png'
             gt_path = test_dir / method / f'{image_name}_gt.png'
             if cfg.data.type == 'Waymo':
-                obj_bound_path = os.path.join(dataset.source_path, "dynamic_mask_15", f'{image_name}.png')
+                obj_bound_path = waymo_masks / f'{image_name}.png'
             else:
                 obj_bound_path = os.path.join(dataset.source_path, "dynamic_masks/all", f'{image_name}.png')
             
@@ -82,6 +87,7 @@ def evaluate(split='test'):
 
         psnrs = []
         psnrs_obj = []
+        object_names = []
         ssims = []
         lpipss = []
         geometry_by_view = {}
@@ -107,6 +113,7 @@ def evaluate(split='test'):
             psnrs.append(psnr(render, gt))
             if obj_mask.sum() != 0:
                 psnrs_obj.append(psnr(render, gt, obj_mask))
+                object_names.append(image_names[idx])
             lpipss.append(lpips(render, gt, net_type='alex'))
             if cfg.eval.eval_geometry:
                 camera = cam_infos[idx]
@@ -126,11 +133,11 @@ def evaluate(split='test'):
         
         full_dict[scene_dir][method].update({"SSIM": torch.tensor(ssims).mean().item(),
                                         "PSNR": torch.tensor(psnrs).mean().item(),
-                                        "PSNR(OBJ)": torch.tensor(psnrs_obj).mean().item(),
+                                        "PSNR(OBJ)": torch.tensor(psnrs_obj).mean().item() if psnrs_obj else None,
                                         "LPIPS": torch.tensor(lpipss).mean().item()})
         per_view_dict[scene_dir][method].update({"SSIM": {name: ssim for ssim, name in zip(torch.tensor(ssims).tolist(), image_names)},
                                                     "PSNR": {name: psnr for psnr, name in zip(torch.tensor(psnrs).tolist(), image_names)},
-                                                    "PSNR(OBJ)": {name: psnr for psnr, name in zip(torch.tensor(psnrs_obj).tolist(), image_names)},
+                                                    "PSNR(OBJ)": {name: psnr for psnr, name in zip(torch.tensor(psnrs_obj).tolist(), object_names)},
                                                     "LPIPS": {name: lp for lp, name in zip(torch.tensor(lpipss).tolist(), image_names)}})
         if geometry_by_view:
             # Match RGB aggregation: average per-view scores, rather than pooling

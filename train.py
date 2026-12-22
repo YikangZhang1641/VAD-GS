@@ -397,6 +397,7 @@ def training():
         if "seg_bkgd" in viewpoint_cam.guidance:
             seg_bkgd_mask = viewpoint_cam.guidance['seg_bkgd']
 
+        mono_depth = None
         if "mono_depth" in viewpoint_cam.guidance:
             mono_depth = viewpoint_cam.guidance['mono_depth']
             mono_depth = mono_depth.cuda(non_blocking=True) if not mono_depth.is_cuda else mono_depth
@@ -1139,7 +1140,8 @@ def training():
                 image_obj, acc_obj = render_pkg_obj["rgb"], render_pkg_obj['acc']
             acc_obj = acc_obj.repeat(3, 1, 1)
             # row1 = torch.cat([acc, image_obj, acc_obj], dim=2)
-            row1 = torch.cat([voxel_depth_tensor[None,:,:].repeat(3,1,1) / voxel_depth_tensor.max(), image_obj, mono_depth.repeat(3,1,1)], dim=2)
+            preview = mono_depth.repeat(3,1,1) if mono_depth is not None else acc_obj
+            row1 = torch.cat([voxel_depth_tensor[None,:,:].repeat(3,1,1) / voxel_depth_tensor.max().clamp_min(1e-6), image_obj, preview], dim=2)
             # row1 = torch.cat([normal_gt/2+0.5, image_obj, soft_render_pkg['normals']/2+0.5], dim=2)
             image_to_show = torch.cat([row0, row1], dim=1)
             image_to_show = torch.clamp(image_to_show, 0.0, 1.0)

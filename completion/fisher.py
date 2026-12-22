@@ -18,21 +18,29 @@ def _features(rows):
     # Build the four-channel bank in small
     # batches so there is no full size copy of the RGB stack or gradients.
     n = len(rows)
-    h, w = rows[0]["ok"].shape
+    # The bank uses a common origin. Pad only below/right, and carry
+    # the true source bounds into _measure so padding can never vote.
+    h, w = map(max, zip(*(r["ok"].shape for r in rows)))
+
+    def pad(x):
+        if x.shape == (h, w):
+            return x
+        return F.pad(x, (0, w - x.shape[1], 0, h - x.shape[0]))
+
     bank = rows[0]["ok"].new_empty((n, 4, h, w), dtype=torch.float32)
     dx = bank.new_tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]) / 8
     kernel = torch.stack([dx, dx.T])[:, None]
     for s in range(0, n, 8):
         part = rows[s : s + 8]
-        gray = torch.stack([r["gray"] if "gray" in r else r["gt"].mean(0) for r in part]).float()
+        gray = torch.stack([pad(r["gray"] if "gray" in r else r["gt"].mean(0)) for r in part]).float()
         out = bank[s : s + len(part)]
         out[:, 0] = gray
         out[:, 1:3] = F.conv2d(gray[:, None], kernel, padding=1)
-        out[:, 3] = torch.stack([r["ok"] for r in part])
+        out[:, 3] = torch.stack([pad(r["ok"]) for r in part])
     return bank
 
 
-def _measure(i, r, bank, K, T):
+def _measure(i, r, bank, K, T, sizes):
     """F/lambda and one-percent log-depth displacement at each hypothesis."""
     n, _, h, w = bank.shape
     uv = torch.as_tensor(r["uv"], device=bank.device, dtype=torch.long).reshape(-1, 2)
@@ -47,7 +55,8 @@ def _measure(i, r, bank, K, T):
     offsets = uv.new_tensor([(a, b) for b in (-2, 0, 2) for a in (-2, 0, 2)])
     patch = uv[:, None, :] + offsets
     px, py = patch.unbind(-1)
-    inside = ((px >= 1) & (px < w - 2) & (py >= 1) & (py < h - 2)).all(1)
+    rh, rw = r["ok"].shape
+    inside = ((px >= 1) & (px < rw - 2) & (py >= 1) & (py < rh - 2)).all(1)
     ref = bank[i][:, py.clamp(0, h - 1), px.clamp(0, w - 1)]
     inside &= (ref[3] > 0.99).all(1)
     centered = (ref[0] - ref[0].mean(1, keepdim=True)).repeat_interleave(2, 0)
@@ -64,8 +73,10 @@ def _measure(i, r, bank, K, T):
     grid = xy * bank.new_tensor([2 / (w - 1), 2 / (h - 1)]) - 1.0
     values = F.grid_sample(bank, grid, align_corners=True)
     u, v = xy.unbind(-1)
+    sh, sw = sizes.T[:, :, None, None]
     valid = (
-        (q[..., 2] > 0) & (u >= 1) & (u < w - 2) & (v >= 1) & (v < h - 2) & (values[:, 3] > 0.99)
+        (q[..., 2] > 0) & (u >= 1) & (u < sw - 2) & (v >= 1) & (v < sh - 2)
+        & (values[:, 3] > 0.99)
     ).all(2)
     valid &= (inside[:, None] & good).flatten()[None]
     valid[i] = False
@@ -121,11 +132,16 @@ def _independent(info, weights):
     n = len(info)
     pairs = info.new_zeros((n, n, n))
     for i, f in enumerate(info):
-        shared = (f[:, None] > 0) & (f[None] > 0)
-        gain = torch.where(shared, utility(f[:, None] + f[None]), 0.0)
-        pairs[i] = 0.5 * (gain * weights[i]).sum(-1)
+        # Tile only temporary source pairs. Every source and every
+        # hypothesis still participates, with the same reduction order.
+        block = max(1, (32 * 1024**2) // max(f.numel(), 1))
+        for j in range(0, n, block):
+            part = f[j:j+block, None]
+            shared = (part > 0) & (f[None] > 0)
+            gain = torch.where(shared, utility(part + f[None]), 0.0)
+            pairs[i, j:j+block] = 0.5 * (gain * weights[i]).sum(-1)
+            del shared, gain
         pairs[i].fill_diagonal_(0)
-        del shared, gain
     # A source with no measurable pair cannot provide a reverse PM table.
     pair = pairs.cpu().numpy()
     active = np.ones(n, dtype=bool)
@@ -176,6 +192,7 @@ def select(views, log):
     if n < 3 or not width:
         return {i: [] for i in ids}
     bank = _features(rows)
+    sizes = bank.new_tensor([r["ok"].shape for r in rows])
     K, T = [torch.stack([r[k] for r in rows]) for k in ("K", "T")]
     info = bank.new_zeros((n, n, width))
     weights = bank.new_zeros((n, width))
@@ -183,7 +200,7 @@ def select(views, log):
     for i, r in enumerate(rows):
         k = len(r["uv"]) * 2
         if k:
-            info[i, :, :k], weights[i, :k], shift[i, :, :k] = _measure(i, r, bank, K, T)
+            info[i, :, :k], weights[i, :k], shift[i, :, :k] = _measure(i, r, bank, K, T, sizes)
     del bank
     own, pair, active = _independent(info, weights)
     grouped = True

@@ -357,7 +357,7 @@ __device__ float ComputeBilateralNCC(const cudaTextureObject_t ref_image, const 
         return cost_max;
     }
 
-    const int p_center = p.y * src_camera.width + p.x;
+    const int p_center = p.y * ref_camera.width + p.x;
 
     const int src_x = static_cast<int>(pt.x);
     const int src_y = static_cast<int>(pt.y);

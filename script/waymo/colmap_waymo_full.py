@@ -60,7 +60,8 @@ def run_colmap_waymo(result):
     cams = result['cams']
     split_test = cfg.data.get('split_test', -1)
     split_train = cfg.data.get('split_train', -1)
-    num_frames = len(image_filenames)
+    # All cameras at a timestamp belong to one split.
+    num_frames = len(set(frames_idx))
     train_frames, test_frames = get_val_frames(
         num_frames, 
         test_every=split_test if split_test > 0 else None,

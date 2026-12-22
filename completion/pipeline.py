@@ -12,15 +12,19 @@ from . import fisher, gate, initialize, match, rigid, score, state, write
 
 class Completion:
     def __init__(self, cfg, model, renderer, cameras):
-        if cfg.data.type != "Waymo" or len(cfg.data.cameras) != 1:
-            raise ValueError("The current adapter accepts single-camera Waymo sequences.")
+        if cfg.data.type != "Waymo":
+            raise ValueError("Coverage expects a Waymo sequence")
         if not cfg.render.render_normal or not cfg.data.vggt_predictions:
             raise ValueError("Coverage requires rendered normals and a training-only VGGT cache.")
         self.views = {int(c.id): c for c in cameras}
         if len(self.views) != len(cameras) or any(c.meta["is_val"] for c in cameras):
             raise ValueError("Expected unique training views only")
-        if len({(c.image_width, c.image_height) for c in cameras}) != 1:
-            raise ValueError("PatchMatch requires equal image sizes")
+        if len(cfg.data.cameras) > 1:
+            pairs = {(c.meta["frame"], c.meta["cam"]) for c in cameras}
+            frames = {frame for frame, _ in pairs}
+            expected = {(f, cam) for f in frames for cam in cfg.data.cameras}
+            if len(pairs) != len(cameras) or pairs != expected:
+                raise ValueError("Missing or duplicate (frame, camera) in the training split")
         self.signature = [
             (i, c.image_name, int(c.image_width), int(c.image_height))
             for i, c in sorted(self.views.items())
@@ -35,6 +39,8 @@ class Completion:
         self.order = random.Random(10)
         self.enabled = not cfg.optim.skip_view_selection
         self.iteration = 0
+        if len(cfg.data.cameras) > 1:
+            self.log("training_views", names={i: c.image_name for i, c in self.views.items()})
 
     def log(self, event, **data):
         with (self.path / "coverage.jsonl").open("a") as f:
@@ -83,6 +89,10 @@ class Completion:
         self.log("round", seconds=time.monotonic() - start)
 
     def measure_and_write(self, cache, dataset):
+        if len({(c.image_width, c.image_height) for c in self.views.values()}) > 1:
+            import patchmatch_cuda
+            if not getattr(patchmatch_cuda, "per_view_sizes", False):
+                raise RuntimeError("Rebuild PatchMatch for mixed sizes with bash completion/build.sh")
         ids = sorted(self.views)
         static = {i: match.camera_for_static(self.views[i]) for i in ids}
         if self.priors is None:
