@@ -54,7 +54,9 @@ def readWaymoFullInfo(path, images='images', split_train=-1, split_test=-1, **kw
 
     # zyk
     mono_depth_dir = os.path.join(path, 'depth_v2')
-    load_mono_depth = True # (cfg.mode == 'train') and os.path.exists(mono_depth_dir)
+    # With hard depth disabled this prior is only used in diagnostic tiles.
+    coverage = cfg.optim.get("completion_view_selection") == "coverage"
+    need_depth = not coverage or cfg.optim.hard_depth_end > cfg.optim.hard_depth_start
 
     normal_dir = os.path.join(path, "normal_img")
     load_normal = True
@@ -190,8 +192,8 @@ def readWaymoFullInfo(path, images='images', split_train=-1, split_test=-1, **kw
             guidance['sky_mask'] = Image.fromarray(sky_mask)
 
         # # zyk
-        if load_mono_depth:
-            depth_v2_path = os.path.join(mono_depth_dir, f'{image_name}.png')
+        depth_v2_path = os.path.join(mono_depth_dir, f'{image_name}.png')
+        if need_depth or os.path.isfile(depth_v2_path):
             mono_depth = 255 - cv2.imread(depth_v2_path)[:,:,0]
             guidance['mono_depth'] = Image.fromarray(mono_depth)
 

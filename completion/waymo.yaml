@@ -10,7 +10,7 @@ data:
   type: Waymo
   white_background: true
   selected_frames: [0, 39]  # Example inclusive range. Set for your sequence.
-  cameras: [0]
+  cameras: [0]  # [0, 1, 2] for the front trio, [0, 1, 2, 3, 4] for all five
   use_tracker: false
   sam_id_map: []  # SAM instance ID to Waymo track ID
   extent: 20

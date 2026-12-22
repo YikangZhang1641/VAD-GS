@@ -548,7 +548,7 @@ def depth_propagation(current_view, src_idxs, rendered_depth, rendered_normals, 
         mask_tensors.append(255*all_mask.byte().contiguous().cuda())
         # image_tensors.append(src_viewpoint.original_image[channel].contiguous().cuda())
         image_tensors.append(src_viewpoint.original_image.mean(axis=0).contiguous().cuda())
-        row = torch.concat([src_ext[:3,:3].reshape(-1), src_ext[:3,3].reshape(-1), src_K.reshape(-1), torch.tensor([img_H, img_W, depth_min, depth_max])])
+        row = torch.concat([src_ext[:3,:3].reshape(-1), src_ext[:3,3].reshape(-1), src_K.reshape(-1), torch.tensor([*all_mask.shape, depth_min, depth_max])])
         camera_tensors.append(row.float().unsqueeze(0).contiguous().cuda())
 
     if len(image_tensors) < 2:

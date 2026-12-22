@@ -1,14 +1,14 @@
 # Geometry-aware Gaussian completion
 
-This module plugs into VAD-GS at upstream commit `a821a70`. The configuration selects one training path. Other configurations keep the existing Fisher or heuristic path. This adapter supports **one Waymo camera**, static background and rigid tracks. All views must have the same rendered size. Input frames, camera, split and paths come from the YAML. The implementation does not remove objects or require target annotations.
+This module implements the coverage path in VAD-GS. The configuration selects one training path. Other configurations keep the existing Fisher or heuristic path. The coverage path supports one or more synchronized Waymo cameras, including different heights, for the static background and rigid tracks. Input frames, cameras, split and paths come from the YAML. The implementation does not remove objects or require target annotations.
 
 ## Inputs and build
 
 Use the upstream Linux CUDA environment and install the dependencies in the repository README, including simple-knn and the upstream renderer used at evaluation. Use a compatible PyTorch with scatter_reduce_, OpenCV, Pillow, NumPy, PyYAML, the SAM 2.1 package and VGGT-Ω. The CUDA code retains the original licensing restrictions, including [the rasterizer license](cuda/riskdraw/LICENSE.md). Model weights and datasets are external.
 
-Start in the repository root. Edit [waymo.yaml](waymo.yaml) to set source_path to an existing converted Waymo directory, a distinct exp_name, selected_frames (inclusive), cameras (one index), split_test and max_image_width. The example span is editable. Keep resolution_scales at [1]. The default split holds out local frame indices 5, 10, 15 and so on. Use a separate output directory and prediction filename when changing the scene or split. Choose a window that fits memory. Fisher selection compares all training views and the PM maps are resident for one round.
+Start in the repository root. Edit [waymo.yaml](waymo.yaml) to set source_path to an existing converted Waymo directory, a distinct exp_name, selected_frames (inclusive), cameras (one or more distinct indices), split_test and max_image_width. The example span is editable. Keep resolution_scales at [1]. The default split holds out local frame indices 5, 10, 15 and so on. Use a separate output directory and prediction filename when changing the scene, camera list or split. Choose a window that fits memory. Fisher selection compares all training views and the PM maps are resident for one round.
 
-The upstream reader expects images/{frame:06d}_{camera}.png, intrinsics, extrinsics, ego_pose, timestamps.json, track/track_info.txt, track/track_camera_vis.json, sky_mask, depth_v2, normal_img and pointcloud.npz. Use the upstream converted data layout, including zero-based camera indices, vehicle-frame points and aligned camera_projection rows. The reader still loads monocular maps even with monocular losses disabled. The example uses LiDAR initialization with COLMAP disabled.
+The upstream reader expects images/{frame:06d}_{camera}.png, intrinsics, extrinsics, ego_pose, timestamps.json, track/track_info.txt, track/track_camera_vis.json, sky_mask, normal_img and pointcloud.npz. Use the upstream converted data layout, including zero-based camera indices, vehicle-frame points and aligned camera_projection rows. Supply depth_v2 when using the hard monocular depth loss. The example uses LiDAR initialization with COLMAP disabled.
 
 ```bash
 bash completion/build.sh
@@ -16,7 +16,7 @@ python -m completion.test_cpu
 python -m completion.prepare --config completion/waymo.yaml --sam-checkpoint /path/to/sam2.1_hiera_large.pt
 ```
 
-The build produces two local extensions. Keep them local. Training selects them before importing the renderer. Preprocessing reads trusted NumPy point dictionaries, takes the nearest positive camera Z per native pixel, and generates offline SAM 2.1 region labels and actor masks. Moving tracks use projected box prompts and track IDs 0–254. Mask value 255 is background. Use sam_id_map: [] for generated masks. The PM mask encoding supports up to 253 automatic regions. For existing assets, use --only lidar or --only masks as needed. Existing files are kept unless --overwrite is passed. For a fresh set use a clean input copy or explicitly replace all derived files together. No segmentation model runs during training.
+Rebuild after changing the PatchMatch binding. The build produces two local extensions. Keep them local. Training selects them before importing the renderer. Preprocessing reads trusted NumPy point dictionaries, takes the nearest positive camera Z per native pixel, and generates offline SAM 2.1 region labels and actor masks. Moving tracks use projected box prompts and track IDs 0–254. Mask value 255 is background. Use sam_id_map: [] for generated masks. The PM mask encoding supports up to 253 automatic regions. For existing assets, use --only lidar or --only masks as needed. Existing files are kept unless --overwrite is passed. For a fresh set use a clean input copy or explicitly replace all derived files together. No segmentation model runs during training.
 
 Set vggt_root and checkpoint in [omega.yaml](omega.yaml) to the local VGGT-Ω checkout and weights. Generate one training-only cache per split.
 
@@ -28,6 +28,15 @@ python metrics.py --config completion/waymo.yaml mode evaluate
 ```
 
 The upstream evaluation path uses the original positive native LiDAR rays and the configured opacity threshold, with per-view aggregation. See [geometry_metrics.py](../lib/utils/geometry_metrics.py). No custom masked metric or result files are bundled.
+
+## Camera selection
+
+Set `data.cameras` in the training YAML to `[0]` for front, `[0, 1, 2]` for the three forward cameras or `[0, 1, 2, 3, 4]` to include both side cameras. Use a complete set of images and calibration for each selected timestamp. For each new camera set, run the preprocessing and prediction commands above. Keep all cameras from a given timestamp on the same side of the train/test split. A held-out image is never eligible as a support. Start a new run after changing the camera set.
+
+* One native LiDAR return can have two camera projections. The initial cloud stores one point with both observations. Each camera has its own native depth map. Preprocessing generates SAM masks per image and uses shared actor IDs. Background segment IDs are local to an image.
+* The Fisher candidate pool includes all training views. A different camera can help when its field of view overlaps and its observations have depth sensitivity. Support from another camera is optional. Rigid tracks use object-space geometry and their own support selector.
+* A stack contains the number of training timestamps multiplied by the number of cameras. At a fixed step budget, each view receives fewer training updates as cameras are added. The Fisher pair search grows faster than the number of views. Start with a short time window to check GPU memory.
+* The `training_views` record in `coverage.jsonl` maps view IDs in the `fisher` and `rigid` records to image names on multi-camera runs. Find the camera index after the underscore. A selected source is a candidate for per-pixel verification.
 
 ## From one training stack to the next
 

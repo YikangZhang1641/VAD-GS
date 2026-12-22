@@ -278,8 +278,8 @@ def measure(cameras, gaussians, render_cache, log=None, *, noise, history):
             if log:
                 log("rigid", **info, reason="insufficient_masked_views")
             continue
-        # The binding uploads every image using the reference pitch. Use
-        # one common H,W per actor, with at least the NCC radius on all sides.
+        # Actor crops retain a common H,W per track with a margin for NCC.
+        # K is shifted into crop coordinates separately for every observation.
         boxes = [bounds[0] for _, _, _, bounds in candidates]
         w = (max(x2 - x1 for x1, _, x2, _ in boxes) + 10 + 31) // 32 * 32
         h = (max(y2 - y1 for _, y1, _, y2 in boxes) + 10 + 31) // 32 * 32

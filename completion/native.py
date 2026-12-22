@@ -17,6 +17,17 @@ def camera_pixels(camera_projection, camera, size=None):
     return uv.astype(np.int64), match.any(1)
 
 
+def frame_observations(projection, sizes):
+    """One point per return, with one or two native pixel observations.
+
+    Return the union mask in scan order and per-camera (compact rows, pixels).
+    A return seen by two cameras must not become two initial Gaussians.
+    """
+    obs = {c: camera_pixels(projection, c, size) for c, size in sizes.items()}
+    keep = np.logical_or.reduce([ok for _, ok in obs.values()])
+    return keep, {c: (np.flatnonzero(ok[keep]), uv[ok]) for c, (uv, ok) in obs.items()}
+
+
 def sparse_depth(cloud, projection, extrinsic, camera, size):
     """One positive camera-Z value per native pixel. Keep the nearest return."""
     uv, ok = camera_pixels(projection, camera, size)

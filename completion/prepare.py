@@ -13,7 +13,7 @@ from PIL import Image
 from .native import sparse_depth
 
 
-def tracks(root, camera, frames):
+def tracks(root, cameras, frames):
     visible = json.loads((root / "track/track_camera_vis.json").read_text())
     boxes = defaultdict(dict)
     for line in (root / "track/track_info.txt").read_text().splitlines()[1:]:
@@ -21,7 +21,7 @@ def tracks(root, camera, frames):
         if not row or row[2] in ("sign", "misc"):
             continue
         f, j = int(row[0]), int(row[1])
-        if f in frames and camera in visible[str(j)][str(f)]:
+        if f in frames and set(cameras).intersection(visible[str(j)][str(f)]):
             boxes[j][f] = np.array(row[4:11], float)
     poses = {f: np.loadtxt(root / f"ego_pose/{f:06d}.txt") for f in frames}
     result = defaultdict(dict)
@@ -32,7 +32,10 @@ def tracks(root, camera, frames):
             if not 0 <= j < 255:
                 raise ValueError("SAM masks require track IDs in 0..254")
             for f, r in seq.items():
-                result[f][j] = r
+                # Test motion on the union of visible timestamps, just like the reader.
+                for camera in cameras:
+                    if camera in visible[str(j)][str(f)]:
+                        result[f, camera][j] = r
     return result
 
 
@@ -82,10 +85,12 @@ def main():
     cfg = yaml.safe_load(Path(args.config).read_text())
     root = Path(cfg.get("workspace", ".")) / cfg["source_path"]
     data = cfg["data"]
-    (cam,) = data["cameras"]
+    cameras = data["cameras"]
+    if not cameras or len(set(cameras)) != len(cameras):
+        parser.error("data.cameras must contain distinct Waymo camera IDs")
     start, end = data["selected_frames"]
     frames = range(start, end + 1)
-    C = np.loadtxt(root / f"extrinsics/{cam}.txt")
+    extrinsics = {c: np.loadtxt(root / f"extrinsics/{c}.txt") for c in cameras}
     if args.only != "lidar":
         if not args.sam_checkpoint:
             parser.error("--sam-checkpoint is required for masks")
@@ -103,9 +108,11 @@ def main():
             net, points_per_side=32, points_per_batch=32, crop_n_layers=0
         )
         predictor = SAM2ImagePredictor(net)
-        boxes = tracks(root, cam, frames)
-        fx, fy, cx, cy = np.loadtxt(root / f"intrinsics/{cam}.txt")[:4]
-        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
+        boxes = tracks(root, cameras, frames)
+        intrinsics = {}
+        for cam in cameras:
+            fx, fy, cx, cy = np.loadtxt(root / f"intrinsics/{cam}.txt")[:4]
+            intrinsics[cam] = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
     if args.only != "masks":
         with np.load(root / "pointcloud.npz", allow_pickle=True) as f:
             cloud = f["pointcloud"].item()
@@ -122,7 +129,8 @@ def main():
         else:
             Image.fromarray(values).save(path)
 
-    for f in frames:
+    for f, cam in itertools.product(frames, cameras):
+        C = extrinsics[cam]
         name = f"{f:06d}_{cam}"
         with Image.open(root / "images" / (name + ".png")) as image:
             if args.only != "masks":
@@ -131,7 +139,7 @@ def main():
             if args.only != "lidar":
                 with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
                     bg, ids = segment(
-                        np.array(image.convert("RGB")), boxes[f], C, K, auto, predictor
+                        np.array(image.convert("RGB")), boxes[f, cam], C, intrinsics[cam], auto, predictor
                     )
                 save("sam_masks", name + ".png", ids)
                 save("sam_bkgd_masks", name + ".png", bg)

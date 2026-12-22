@@ -31,6 +31,20 @@ class Checks(unittest.TestCase):
         self.assertEqual(out["value"].tolist(), [4.0])
         self.assertTrue(out["mask"][3, 3])
 
+    def test_native_multi_camera(self):
+        # Same return in two views, second slot only, outside this split, invalid.
+        xy = np.array([[0, 4, 3, 3, 1, 1], [1, 7, 0, 3, 7, 2],
+                       [2, 3, 2, -1, 0, 0], [3, 0, 3, -1, 0, 0]])
+        mask, views = native.frame_observations(xy, {0: (8, 6), 3: (8, 3)})
+        self.assertEqual(mask.tolist(), [True, True, False, False])
+        self.assertEqual(views[0][0].tolist(), [0])
+        self.assertEqual(views[3][0].tolist(), [0, 1])
+        self.assertEqual(views[3][1].tolist(), [[1, 1], [7, 2]])
+        one, only = native.frame_observations(xy, {3: (8, 3)})
+        uv, valid = native.camera_pixels(xy, 3, (8, 3))
+        np.testing.assert_array_equal(one, valid)
+        np.testing.assert_array_equal(only[3][1], uv[valid])
+
     def test_layer_and_support(self):
         z = torch.tensor([1.0, 2.0, 3.0])
         one = torch.ones_like(z)
@@ -129,6 +143,13 @@ class Checks(unittest.TestCase):
             )
         result = match.verify(views[0], views, pixel=True)
         self.assertTrue(result["valid"][:, 1:7].all())
+        # A shorter, narrower source must use its own grid for sampling.
+        for field in ("ray", "z", "valid", "ok"):
+            views[2][field] = views[2][field][..., :4, :8]
+        rect = match.verify(views[0], views, pixel=True)["valid"]
+        self.assertTrue(rect[:4, 1:6].all())
+        self.assertFalse(rect[4:].any())
+        self.assertFalse(rect[:, 6:].any())
         views[2]["valid"].zero_()
         self.assertFalse(match.verify(views[0], views, pixel=True)["valid"].any())
         rows = torch.zeros(1, 22)
@@ -199,6 +220,13 @@ class Checks(unittest.TestCase):
         choices = fisher.select(views, None)
         self.assertEqual(choices, {1: [4, 9], 4: [1, 9], 9: [1, 4]})
         self.assertEqual(match.labels(one, one.int()).unique().tolist(), [1])
+        # No change within overlap. Points outside the source cannot get support
+        # from the padding used by the batched sampler.
+        for k in ("gt", "ok", "depth", "prior", "score"):
+            views[9][k] = views[9][k][..., :24, :35]
+        self.assertEqual(fisher.select(views, None), choices)
+        views[1]["uv"] = torch.tensor([[19, 25]])
+        self.assertFalse(any(fisher.select(views, None).values()))
 
     def test_cache_resume(self):
         cameras = [
@@ -225,6 +253,16 @@ class Checks(unittest.TestCase):
         a.shuffle(stack)
         b.shuffle(b.remaining)
         self.assertEqual(stack, b.remaining)
+        cfg.data.cameras = [0, 3]
+        for n, c in enumerate(cameras):
+            c.meta.update(frame=n // 2, cam=cfg.data.cameras[n % 2])
+        from unittest.mock import patch
+        with patch.object(Completion, "log"):
+            multi = create()
+            self.assertEqual(len(multi.views), 4)
+            cameras[3].meta["cam"] = 0
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                create()
 
 
 if __name__ == "__main__":

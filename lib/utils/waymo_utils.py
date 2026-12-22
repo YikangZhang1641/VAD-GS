@@ -615,6 +615,13 @@ def generate_dataparser_outputs(
     #     cv2.imwrite(f'obj_bounds/{i}.png', x)
     
     coverage = cfg.optim.get('completion_view_selection') == 'coverage'
+    if coverage:
+        expected = [(frame, cam) for frame in range(start_frame, end_frame + 1)
+                    for cam in sorted(cameras)]
+        actual = list(zip(frames, cams))
+        if not cameras or len(set(cameras)) != len(cameras) or actual != expected:
+            missing = sorted(set(expected) - set(actual))
+            raise ValueError(f"Expected one image per selected frame and camera. Missing: {missing[:5]}")
     use_sfm = not coverage or cfg.data.get('use_colmap', True)
     # run colmap
     colmap_basedir = os.path.join(f'{cfg.model_path}/colmap')
@@ -680,7 +687,8 @@ def generate_dataparser_outputs(
             # channel 5: y (axis along image height)
             # Note: pixel 0 corresponds to the left edge of the first pixel in the image.
 
-        normals_world_all = []
+        # COLMAP uses scene IDs, including slots skipped in the training split.
+        normals_world_all = {}
         N_VIEWS = (end_frame-start_frame+1)*num_cameras
         for i, frame in tqdm(enumerate(range(start_frame, end_frame+1))):
             idxs = list(range(i * num_cameras, (i+1) * num_cameras))
@@ -694,22 +702,12 @@ def generate_dataparser_outputs(
             raw_2d = pts2d_dict[frame]
 
 
-            # use the first projection camera
-            points_camera_all = raw_2d[..., 0] # np.concatenate([raw_2d[..., 0], raw_2d[..., 3]])
-            # points_projw_all = np.concatenate([raw_2d[..., 1], raw_2d[..., 4]])
-            # points_projh_all = np.concatenate([raw_2d[..., 2], raw_2d[..., 5]])
-
-            # each point should be observed by at least one camera in camera lists
-            mask = np.array([c in cameras for c in points_camera_all]).astype(np.bool_)
-            
-            # get filtered LiDAR pointcloud position and color        
             if coverage:
-                from completion.native import camera_pixels
-                if len(cameras) != 1:
-                    raise ValueError('Coverage initialization currently expects a single Waymo camera')
-                height, width = cv2.imread(image_filenames_frame[0]).shape[:2]
-                uv, mask = camera_pixels(raw_2d, cameras[0], (width, height))
-                uv = uv[mask]
+                from completion.native import frame_observations
+                sizes = {cam: (image_widths[cam], image_heights[cam]) for cam in cams_frame}
+                mask, observed = frame_observations(raw_2d, sizes)
+            else:
+                mask = np.isin(raw_2d[:, 0], cameras)
             points_xyz_vehicle = raw_3d[mask] # raw_3d.repeat(2,0)[mask]
 
             # transfrom LiDAR pointcloud from vehicle frame to world frame
@@ -749,10 +747,11 @@ def generate_dataparser_outputs(
                 # normals_world = normals_transformed @ ego_pose[:3, :3].T # (H, W, 3) * (3, 3)
                 normals_world = normals_transformed @ c2w[:3,:3].T # @ np.linalg.inv(ext)[:3, :3] 
                 # points_xyz_cam = points_xyz @ w2c.T
-                normals_world_all.append(normals_world)
+                if use_sfm:
+                    normals_world_all[idx] = normals_world
 
                 if coverage:
-                    mask = np.ones(len(uv), dtype=bool)
+                    mask, uv = observed[cam]
                     mask_projw, mask_projh = uv.T
                 else:
                     view_pos_world = np.concatenate([points_xyz_world[:,:3], np.ones_like(points_xyz_world[:,:1])], axis=-1)
@@ -772,9 +771,14 @@ def generate_dataparser_outputs(
 
                 # points_rgb[mask_cam] = mask_rgb
                 # points_normal[mask_cam] = mask_normal
+                if coverage and num_cameras > 1:
+                    # A native return has at most two camera slots. Combine its
+                    # observations once, after rotating normals into world axes.
+                    shared = points_visibility[mask, idxs[0]:idx].any(1)
+                    mask_rgb[shared] = (mask_rgb[shared] + points_rgb[mask[shared]]) * 0.5
+                    mask_normal[shared] = (mask_normal[shared] + points_normal[mask[shared]]) * 0.5
                 points_rgb[mask] = mask_rgb
                 points_normal[mask] = mask_normal
-                # points_trackview[mask_cam] = idx
                 points_visibility[mask, idx] = True
 
             ## Normal Prior Visualization
@@ -959,7 +963,9 @@ def generate_dataparser_outputs(
         
             points_bkgd_xyz = np.concatenate([np.array(downsample_outlier_pcd.points), points_colmap_xyz], axis=0) 
             points_bkgd_rgb = np.concatenate([np.array(downsample_outlier_pcd.colors), points_colmap_rgb], axis=0)
-        except:
+        except Exception:
+            if coverage and use_sfm:
+                raise
             print('No colmap pointcloud')
             points_bkgd_xyz = np.array(downsample_outlier_pcd.points)
             points_bkgd_rgb = np.array(downsample_outlier_pcd.colors)
